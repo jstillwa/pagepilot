@@ -349,5 +349,38 @@ describe('WS-5 action-classifier & TOCTOU (INV-005)', () => {
       expect(missing.code).toBe('TARGET_CHANGED');
       expect(missing.changes).toContain('target_missing');
     }
+
+    // Mutated tagName/role/inputType/formMethod/targetUrl/ref all detected
+    const multiFieldDrift = verifyActionTarget(
+      initial.snapshot,
+      {
+        ...initialMeta,
+        ref: 'f0_e99',
+        tagName: 'a',
+        role: 'link',
+        inputType: 'submit',
+        formMethod: 'POST',
+        targetUrl: 'https://shop.example/other',
+      },
+      { action: 'click' },
+    );
+    expect(multiFieldDrift.ok).toBe(false);
+    if (!multiFieldDrift.ok) {
+      expect(multiFieldDrift.changes.some((c) => c.startsWith('ref:'))).toBe(
+        true,
+      );
+      expect(
+        multiFieldDrift.changes.some((c) => c.startsWith('tagName:')),
+      ).toBe(true);
+      expect(multiFieldDrift.changes.some((c) => c.startsWith('role:'))).toBe(
+        true,
+      );
+      expect(
+        multiFieldDrift.changes.some((c) => c.startsWith('formMethod:')),
+      ).toBe(true);
+      expect(
+        multiFieldDrift.changes.some((c) => c.startsWith('targetUrl:')),
+      ).toBe(true);
+    }
   });
 });

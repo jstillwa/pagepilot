@@ -313,4 +313,61 @@ describe('WS-5 dnr-policy (INV-006)', () => {
     expect(manager.getActiveRuleIds()).toEqual([]);
     expect(fakeBrowser.webNavigation.onCommitted.hasListeners()).toBe(false);
   });
+
+  it('serializes concurrent activate/setTrackedTabIds/deactivate calls without deadlocks or post-deactivate rule leaks', async () => {
+    let releaseFirstUpdate: (() => void) | undefined;
+    let notifyEntered!: () => void;
+    const firstUpdateEntered = new Promise<void>((resolve) => {
+      notifyEntered = resolve;
+    });
+    let blockNextUpdate = false;
+    let rules: Browser.declarativeNetRequest.Rule[] = [];
+
+    const dnr = {
+      getSessionRules: vi.fn(async () => [...rules]),
+      updateSessionRules: vi.fn(
+        async (options: Browser.declarativeNetRequest.UpdateRuleOptions) => {
+          if (blockNextUpdate) {
+            blockNextUpdate = false;
+            notifyEntered();
+            await new Promise<void>((resolve) => {
+              releaseFirstUpdate = resolve;
+            });
+          }
+          if (options.removeRuleIds?.length) {
+            const drop = new Set(options.removeRuleIds);
+            rules = rules.filter((r) => !drop.has(r.id));
+          }
+          if (options.addRules?.length) {
+            rules.push(...options.addRules);
+          }
+        },
+      ),
+    };
+
+    const manager = new DnrPolicyManager(
+      { allowlist: ['example.com'] },
+      {
+        tabIds: [10],
+        dnr,
+        webNavigationOnCommitted: fakeBrowser.webNavigation.onCommitted,
+        tabs: { update: vi.fn(async () => ({})) },
+      },
+    );
+
+    blockNextUpdate = true;
+    const activatePromise = manager.activate();
+    const updatePromise = manager.setTrackedTabIds([10, 11]);
+    const deactivatePromise = manager.deactivate();
+
+    await firstUpdateEntered;
+    releaseFirstUpdate?.();
+
+    await Promise.all([activatePromise, updatePromise, deactivatePromise]);
+
+    expect(manager.isActive()).toBe(false);
+    expect(manager.getActiveRuleIds()).toEqual([]);
+    expect(rules).toEqual([]);
+    expect(fakeBrowser.webNavigation.onCommitted.hasListeners()).toBe(false);
+  });
 });

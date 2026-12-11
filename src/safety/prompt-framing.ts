@@ -27,11 +27,20 @@ export interface FramedTurnPrompt {
 }
 
 const DELIMITER_LOOKALIKE_RE =
-  /<<<\s*(?:END_)?UNTRUSTED_PAGE_DATA_[a-zA-Z0-9_-]*(?:\s+[^>]*)?\s*>>>/gi;
+  /<<<\s*(?:END_)?UNTRUSTED_PAGE_DATA_[a-zA-Z0-9_-]*(?:\s[^>]*)?>>>/gi;
 
-export function generateSessionNonce(byteLength = 16): string {
-  if (byteLength < 16) {
-    throw new Error('Session nonce must be at least 16 bytes (128 bits)');
+const MIN_NONCE_BYTES = 16;
+const MAX_NONCE_BYTES = 65_536;
+
+export function generateSessionNonce(byteLength = MIN_NONCE_BYTES): string {
+  if (
+    !Number.isInteger(byteLength) ||
+    byteLength < MIN_NONCE_BYTES ||
+    byteLength > MAX_NONCE_BYTES
+  ) {
+    throw new Error(
+      'Session nonce byteLength must be an integer between 16 and 65536 (at least 128 bits)',
+    );
   }
   const bytes = new Uint8Array(byteLength);
   globalThis.crypto.getRandomValues(bytes);
@@ -65,19 +74,19 @@ export class PromptFramer {
     rawContent: string,
     redact: boolean,
   ): string {
-    let content = rawContent;
+    // Defang delimiter lookalikes and literal nonces before redactText/redactUrl
+    // so a Luhn-valid decimal prefix on a random hex nonce cannot mask the nonce.
+    let content = rawContent.replace(
+      DELIMITER_LOOKALIKE_RE,
+      '[UNTRUSTED_DELIMITER_STRIPPED]',
+    );
+    content = content.replace(this.nonceRe, '[NONCE_REDACTED]');
     if (redact) {
       content =
         source === 'page_url'
           ? redactText(redactUrl(content))
           : redactText(content);
     }
-    // Defang delimiter lookalikes first, then any remaining literal nonce occurrence
-    content = content.replace(
-      DELIMITER_LOOKALIKE_RE,
-      '[UNTRUSTED_DELIMITER_STRIPPED]',
-    );
-    content = content.replace(this.nonceRe, '[NONCE_REDACTED]');
     return content;
   }
 
