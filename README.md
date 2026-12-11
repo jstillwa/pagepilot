@@ -55,7 +55,7 @@ See `SOURCE_CODE_REVIEW.md` for Mozilla Add-ons (AMO) reproducible build verific
 2. Open `chrome://extensions` in Google Chrome.
 3. Enable **Developer mode** (top-right toggle).
 4. Select **Load unpacked** and choose `.output/chrome-mv3/`.
-5. Open the Chrome Side Panel (toolbar Side Panel button) and select **BYOK Browser Agent (Alpha)** from the side panel selector.
+5. Click the **BYOK Browser Agent (Alpha)** toolbar icon directly (or open the Chrome Side Panel and select **BYOK Browser Agent (Alpha)** from the side panel selector).
 6. Accept the first-run data disclosure, open **Settings**, and configure a provider (or select **Mock (Demo / Test)** to inspect pages without an external API key).
 
 ### Microsoft Edge
@@ -69,7 +69,7 @@ See `SOURCE_CODE_REVIEW.md` for Mozilla Add-ons (AMO) reproducible build verific
 2. Open `edge://extensions` in Microsoft Edge.
 3. Enable **Developer mode** (left sidebar toggle).
 4. Select **Load unpacked** and choose `.output/edge-mv3/`.
-5. Open the Edge Sidebar / Side Panel and select **BYOK Browser Agent (Alpha)**.
+5. Click the **BYOK Browser Agent (Alpha)** toolbar icon directly (or open the Edge Sidebar / Side Panel and select **BYOK Browser Agent (Alpha)**).
 
 ### Mozilla Firefox (140+)
 
@@ -82,7 +82,7 @@ See `SOURCE_CODE_REVIEW.md` for Mozilla Add-ons (AMO) reproducible build verific
 2. Open `about:debugging#/runtime/this-firefox` in Firefox 140 or newer.
 3. Select **Load Temporary Add-on...**.
 4. Navigate into `.output/firefox-mv3/` and select `manifest.json`.
-5. Open the Firefox Sidebar (`Ctrl+B` on Linux/Windows, `Cmd+B` on macOS, or the Sidebar toolbar button) and switch to **BYOK Browser Agent (Alpha)**.
+5. Click the **BYOK Browser Agent (Alpha)** toolbar icon directly to toggle the sidebar (or open the Firefox Sidebar with `Ctrl+B` on Linux/Windows, `Cmd+B` on macOS, or the Sidebar menu and switch to **BYOK Browser Agent (Alpha)**).
 6. When prompting on a tab, click **Grant site access** in the Side Panel top bar if host access has not yet been granted for the active site.
 
 ## Local Model Setup (Ollama / LM Studio / `llama.cpp`)

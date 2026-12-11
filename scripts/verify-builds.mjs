@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 const ROOT = process.cwd();
@@ -145,6 +145,67 @@ function verifyTarget(target, failures) {
     manifest.content_security_policy?.extension_pages === EXPECTED_CSP,
     `[${target.name}] extension_pages CSP must be "${EXPECTED_CSP}", got ${JSON.stringify(manifest.content_security_policy)}`,
   );
+
+  assert(
+    failures,
+    Boolean(manifest.action && typeof manifest.action === 'object'),
+    `[${target.name}] manifest.action must be present`,
+  );
+  assert(
+    failures,
+    manifest.action?.default_title === '__MSG_extName__',
+    `[${target.name}] manifest.action.default_title must be "__MSG_extName__", got ${JSON.stringify(manifest.action?.default_title)}`,
+  );
+  assert(
+    failures,
+    Boolean(manifest.icons && typeof manifest.icons === 'object'),
+    `[${target.name}] manifest.icons must be present`,
+  );
+  assert(
+    failures,
+    Boolean(manifest.action?.default_icon),
+    `[${target.name}] manifest.action.default_icon must be present`,
+  );
+
+  const iconEntries = [];
+  if (manifest.icons && typeof manifest.icons === 'object') {
+    for (const [size, iconPath] of Object.entries(manifest.icons)) {
+      iconEntries.push([`icons.${size}`, iconPath]);
+    }
+  }
+  const defaultIcon = manifest.action?.default_icon;
+  if (typeof defaultIcon === 'string') {
+    iconEntries.push(['action.default_icon', defaultIcon]);
+  } else if (defaultIcon && typeof defaultIcon === 'object') {
+    for (const [size, iconPath] of Object.entries(defaultIcon)) {
+      iconEntries.push([`action.default_icon.${size}`, iconPath]);
+    }
+  }
+
+  for (const [label, rawIconPath] of iconEntries) {
+    if (typeof rawIconPath !== 'string' || rawIconPath.length === 0) {
+      failures.push(
+        `[${target.name}] ${label} must be a non-empty icon path string`,
+      );
+      continue;
+    }
+    const relIconPath = rawIconPath.replace(/^\/+/, '');
+    const fullIconPath = path.resolve(target.outDir, relIconPath);
+    const outRoot = path.resolve(target.outDir);
+    if (!fullIconPath.startsWith(`${outRoot}${path.sep}`)) {
+      failures.push(
+        `[${target.name}] ${label} escapes bundle directory: ${rawIconPath}`,
+      );
+      continue;
+    }
+    assert(
+      failures,
+      existsSync(fullIconPath) &&
+        statSync(fullIconPath).isFile() &&
+        statSync(fullIconPath).size > 0,
+      `[${target.name}] missing or empty declared icon ${label} (${rawIconPath}) at ${fullIconPath}`,
+    );
+  }
 
   if (target.name === 'edge') {
     assert(

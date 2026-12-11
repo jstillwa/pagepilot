@@ -108,6 +108,15 @@ export interface BackgroundStartupHandle {
   dnrCleanupPromise: Promise<number[]>;
 }
 
+interface FirefoxSidebarActionApi {
+  toggle?: () => Promise<void>;
+  open?: () => Promise<void>;
+}
+
+type BrowserWithSidebarAction = typeof browser & {
+  sidebarAction?: FirefoxSidebarActionApi;
+};
+
 export function initializeBackground(options?: {
   driver?: BrowserDriver;
   sessionStore?: SessionModeStore;
@@ -120,6 +129,53 @@ export function initializeBackground(options?: {
   );
   const vaultStore = options?.vaultStore ?? new VaultStore();
   const disposeAutoLock = vaultStore.registerAutoLockListener();
+
+  if (typeof browser.sidePanel?.setPanelBehavior === 'function') {
+    try {
+      void Promise.resolve(
+        browser.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }),
+      ).catch(() => {});
+    } catch {
+      // Ignore environments where sidePanel.setPanelBehavior is stubbed/unavailable.
+    }
+  }
+
+  const onActionClicked = (tab: Browser.tabs.Tab): void => {
+    const sidebarAction = (browser as BrowserWithSidebarAction).sidebarAction;
+    if (typeof sidebarAction?.toggle === 'function') {
+      try {
+        void Promise.resolve(sidebarAction.toggle()).catch(() => {
+          try {
+            void Promise.resolve(sidebarAction.open?.()).catch(() => {});
+          } catch {
+            // Ignore fallback open errors.
+          }
+        });
+      } catch {
+        try {
+          void Promise.resolve(sidebarAction.open?.()).catch(() => {});
+        } catch {
+          // Ignore fallback open errors.
+        }
+      }
+      return;
+    }
+
+    if (
+      typeof browser.sidePanel?.open === 'function' &&
+      tab?.windowId != null
+    ) {
+      try {
+        void Promise.resolve(
+          browser.sidePanel.open({ windowId: tab.windowId }),
+        ).catch(() => {});
+      } catch {
+        // Ignore environments where sidePanel.open is stubbed/unavailable.
+      }
+    }
+  };
+
+  browser.action?.onClicked?.addListener(onActionClicked);
 
   const canRunDnrCleanup =
     options?.dnr !== undefined ||
@@ -136,6 +192,7 @@ export function initializeBackground(options?: {
     dispose: () => {
       disposeRpc();
       disposeAutoLock();
+      browser.action?.onClicked?.removeListener(onActionClicked);
     },
     dnrCleanupPromise,
   };
