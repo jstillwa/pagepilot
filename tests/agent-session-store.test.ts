@@ -176,4 +176,82 @@ describe('WS-6 AgentSessionStore (INV-006, INV-007, INV-008)', () => {
       sessionDump[`${SESSION_CHECKPOINT_PREFIX}sess-upgrade`],
     ).toBeUndefined();
   });
+
+  it('cleans up writeQueues, serializes reads with writes, memoizes setAccessLevel, preserves sessionId/promptNonce, and finds getLatestResumableCheckpoint', async () => {
+    const idb = createInMemoryIdbAdapter();
+    const setAccessLevelSpy = vi.fn(async () => {});
+    (
+      fakeBrowser.storage.session as unknown as {
+        setAccessLevel?: typeof setAccessLevelSpy;
+      }
+    ).setAccessLevel = setAccessLevelSpy;
+
+    const store = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    // 1. Memoized setAccessLevel + sessionId / promptNonce redaction exclusion
+    const luhnLikeNonce = '4111111111111111abcdef0123456789';
+    await store.saveCheckpoint(
+      makeCheckpoint({
+        sessionId: 'sessionid-alpha',
+        promptNonce: luhnLikeNonce,
+        status: 'paused',
+        updatedAt: 1000,
+      }),
+    );
+    await store.saveCheckpoint(
+      makeCheckpoint({
+        sessionId: 'sess-confirm',
+        status: 'awaiting_confirmation',
+        updatedAt: 3000,
+      }),
+    );
+    await store.saveCheckpoint(
+      makeCheckpoint({
+        sessionId: 'sess-done',
+        status: 'completed',
+        updatedAt: 5000,
+      }),
+    );
+    await store.saveCheckpoint(
+      makeCheckpoint({
+        sessionId: 'sess-incog-running',
+        hasIncognitoTab: true,
+        status: 'running',
+        updatedAt: 9000,
+      }),
+    );
+
+    expect(setAccessLevelSpy).toHaveBeenCalledTimes(1);
+
+    const alpha = await store.loadCheckpoint('sessionid-alpha');
+    expect(alpha?.sessionId).toBe('sessionid-alpha');
+    expect(alpha?.promptNonce).toBe(luhnLikeNonce);
+
+    // 2. getLatestResumableCheckpoint skips completed and incognito checkpoints
+    const resumable = await store.getLatestResumableCheckpoint();
+    expect(resumable?.sessionId).toBe('sess-confirm');
+
+    // 3. Serialized reads wait for in-flight incognito purge
+    await store.saveCheckpoint(
+      makeCheckpoint({ sessionId: 'sess-race', hasIncognitoTab: false }),
+    );
+    const upgradePromise = store.saveCheckpoint(
+      makeCheckpoint({ sessionId: 'sess-race', hasIncognitoTab: true }),
+    );
+    const readDuringUpgrade = store.loadCheckpoint('sess-race');
+    const [upgradeRes, loadedAfterUpgrade] = await Promise.all([
+      upgradePromise,
+      readDuringUpgrade,
+    ]);
+    expect(upgradeRes.suppressed).toBe(true);
+    expect(loadedAfterUpgrade?.hasIncognitoTab).toBe(true);
+    expect(idb.store.has('sess-race')).toBe(false);
+
+    // 4. writeQueues cleans up all settled entries
+    await store.deleteCheckpoint('sessionid-alpha');
+    const queues = (
+      store as unknown as { writeQueues: Map<string, Promise<void>> }
+    ).writeQueues;
+    expect(queues.size).toBe(0);
+  });
 });

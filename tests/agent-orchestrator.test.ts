@@ -3,8 +3,10 @@ import type { Browser } from 'wxt/browser';
 import { fakeBrowser } from 'wxt/testing/fake-browser';
 import { registerBackgroundRpc } from '../entrypoints/background';
 import {
+  AgentDomainBlockedError,
   AgentOrchestrator,
   AgentRunActiveError,
+  buildLiveTargetMetadata,
   type ContextualIdentitiesApiLike,
   createRpcBrowserDriver,
   DEFAULT_MAX_CONSECUTIVE_ERRORS,
@@ -34,7 +36,12 @@ import {
   type ScreenshotResult,
 } from '../src/driver/types';
 import { createLlmClient } from '../src/llm/client';
-import type { LlmMessage, LlmRequest } from '../src/llm/types';
+import {
+  type LlmMessage,
+  type LlmRequest,
+  OLLAMA_403_REMEDIATION_HINT,
+} from '../src/llm/types';
+import { classifyAction } from '../src/safety/action-classifier';
 import type { DnrApiAdapter } from '../src/safety/dnr-policy';
 import { VaultLockedError, VaultStore } from '../src/vault/vault-store';
 
@@ -1104,7 +1111,7 @@ describe('WS-6 Compiled tool registry & orchestrator integration (INV-002, INV-0
     expect(driver.manageTabs).not.toHaveBeenCalled();
     expect(res.receipts[0]?.data).toEqual({
       ok: true,
-      response: 'staging',
+      response: '[User reply hidden]',
     });
     expect(res.receipts[1]?.errorCode).toBe('GUARDLIST_BLOCKED');
     expect(res.receipts[2]?.errorCode).toBe('TAB_NOT_ATTACHED');
@@ -2080,5 +2087,874 @@ describe('WS-6 Compiled tool registry & orchestrator integration (INV-002, INV-0
     for (const word of ['correct', 'horse', 'battery', 'staple']) {
       expect(serialized).not.toContain(word);
     }
+  });
+
+  it('INV-005: buildLiveTargetMetadata preserves live cross-origin href despite forged click args.url, populates nameAttr/idAttr, and gates file picker click', async () => {
+    const crossAnchor = makeElement({
+      ref: 'f0_e7',
+      tag: 'a',
+      role: 'link',
+      name: 'Partner site',
+      href: 'https://outside.example',
+    });
+    const snapshot = makeSnapshot(
+      10,
+      [crossAnchor],
+      'https://shop.example/cart',
+    );
+
+    // Forged click args.url='https://shop.example' MUST NOT replace live href='https://outside.example'
+    const meta = buildLiveTargetMetadata(
+      snapshot,
+      'f0_e7',
+      'click',
+      { ref: 'f0_e7', url: 'https://shop.example' },
+      'https://shop.example/cart',
+    );
+    expect(meta.targetUrl).toBe('https://outside.example');
+    const cls = classifyAction(meta, {
+      action: 'click',
+      pageUrl: 'https://shop.example/cart',
+    });
+    expect(cls.level).toBe('confirm');
+    expect(cls.reasons).toContain('CROSS_ORIGIN_NAVIGATION');
+
+    // nameAttr / idAttr propagation from extended element metadata & FILE_SYSTEM_PICKER on file input click
+    const extendedSnap = makeSnapshot(
+      10,
+      [
+        {
+          ...makeElement({
+            ref: 'f0_e8',
+            tag: 'input',
+            role: 'textbox',
+            inputType: 'text',
+            name: 'Field',
+          }),
+          nameAttr: 'cvv',
+          idAttr: 'card-security-id',
+        } as DistilledElement,
+        makeElement({
+          ref: 'f0_e9',
+          tag: 'input',
+          role: 'button',
+          inputType: 'file',
+          name: 'Choose file',
+        }),
+      ],
+      'https://shop.example/cart',
+    );
+    const metaAttrs = buildLiveTargetMetadata(
+      extendedSnap,
+      'f0_e8',
+      'type_text',
+      { ref: 'f0_e8', text: 'x' },
+      'https://shop.example/cart',
+    );
+    expect(metaAttrs.nameAttr).toBe('cvv');
+    expect(metaAttrs.idAttr).toBe('card-security-id');
+    expect(
+      classifyAction(metaAttrs, {
+        action: 'type_text',
+        pageUrl: 'https://shop.example/cart',
+      }).level,
+    ).toBe('takeover');
+
+    // Integrated orchestrator regression: live cross-origin anchor href triggers confirm/CROSS_ORIGIN_NAVIGATION
+    mockTabsApi({ 10: { url: 'https://shop.example/cart' } });
+    const hitlSeen: HitlRequest[] = [];
+    const crossOrch = new AgentOrchestrator({
+      driver: makeStubDriver({
+        readPage: vi.fn(async () => snapshot),
+      }),
+      dnr: createInMemoryDnr().dnr,
+      onHitlRequest: async (req) => {
+        hitlSeen.push(req);
+        return { approved: false, reason: 'Cross-origin denied' };
+      },
+    });
+    const crossRes = await crossOrch.run({
+      sessionId: 'sess-xorigin-anchor',
+      goal: 'Click anchor',
+      tabId: 10,
+      mode: 'act',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'x1', name: 'click', arguments: { ref: 'f0_e7' } },
+            ],
+          },
+          { text: 'Stopped.', finishReason: 'stop' },
+        ],
+      },
+    });
+    expect(crossRes.status).toBe('completed');
+    expect(hitlSeen).toHaveLength(1);
+    expect(hitlSeen[0]?.kind).toBe('confirm');
+    expect(hitlSeen[0]?.reasons).toContain('CROSS_ORIGIN_NAVIGATION');
+    expect(hitlSeen[0]?.target?.targetUrl).toBe('https://outside.example');
+
+    const pickerMeta = buildLiveTargetMetadata(
+      extendedSnap,
+      'f0_e9',
+      'click',
+      { ref: 'f0_e9' },
+      'https://shop.example/cart',
+    );
+    const pickerCls = classifyAction(pickerMeta, {
+      action: 'click',
+      pageUrl: 'https://shop.example/cart',
+    });
+    expect(pickerCls.level).toBe('takeover');
+    expect(pickerCls.reasons).toContain('FILE_SYSTEM_PICKER');
+  });
+
+  it('unblocks onHitlRequest immediately on stop(), scrubs scroll dialogEvents, redacts ask_user receipt.data, and preserves unknown tool names on tool_execution_done', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    // 1. onHitlRequest AbortSignal hang fix
+    const hangOrch = new AgentOrchestrator({
+      driver: makeStubDriver(),
+      sessionStore,
+      dnr,
+      onHitlRequest: () => new Promise(() => {}),
+    });
+    hangOrch.subscribe((ev) => {
+      if (ev.type === 'hitl_required') {
+        queueMicrotask(() => hangOrch.stop('User cancelled hung HITL'));
+      }
+    });
+    const hangRes = await hangOrch.run({
+      sessionId: 'sess-hitl-abort',
+      goal: 'Ask user and abort',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'a1', name: 'ask_user', arguments: { prompt: 'Proceed?' } },
+            ],
+          },
+        ],
+      },
+    });
+    expect(hangRes.status).toBe('aborted');
+    expect(hangRes.stopReason).toBe('USER_ABORTED');
+
+    // 2. scroll dialogEvents scrubbing, ask_user receipt.data redaction, and invalid/unknown tool_execution_done
+    const scrollDriver = makeStubDriver({
+      actuate: vi.fn(async (_tabId, cmd) => ({
+        dispatched: true,
+        effect: 'changed' as const,
+        postcondition: 'met' as const,
+        ref: 'ref' in cmd && cmd.ref ? cmd.ref : 'document',
+        action: cmd.kind,
+        dialogEvents: [
+          {
+            kind: 'prompt' as const,
+            message: 'Passphrase: correct horse battery staple',
+            returnValue: null,
+            timestamp: 10,
+          },
+        ],
+      })),
+    });
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const events: OrchestratorEvent[] = [];
+    const orch = new AgentOrchestrator({
+      driver: scrollDriver,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          seenRequests.push(structuredClone(req));
+          return baseClient.stream(req);
+        }),
+        complete: baseClient.complete,
+      },
+      onHitlRequest: async () => ({
+        approved: true,
+        userResponse:
+          'token=sk-secret-token-1234567890abcdef https://app.example/cb?token=asksecret',
+      }),
+      onEvent: (e) => events.push(e),
+    });
+
+    const res = await orch.run({
+      sessionId: 'sess-w2b-fixes',
+      goal: 'Test scroll scrub, ask_user redaction, and invalid tool receipts',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 's1', name: 'scroll', arguments: { direction: 'down' } },
+              { id: 'u1', name: 'ask_user', arguments: { prompt: 'Token?' } },
+              { id: 'bad1', name: 'eval_js', arguments: {} },
+            ],
+          },
+          { text: 'All checked.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    // Scroll dialog scrubbing
+    const serializedReqs = JSON.stringify(seenRequests);
+    expect(serializedReqs).toContain('Passphrase: [REDACTED]');
+    for (const w of ['correct', 'horse', 'battery', 'staple']) {
+      expect(serializedReqs).not.toContain(w);
+    }
+    expect(JSON.stringify(res.receipts[0]?.data)).toContain(
+      'Passphrase: [REDACTED]',
+    );
+
+    // ask_user receipt.data redacted BEFORE emission
+    const askDoneEv = events.find(
+      (e) => e.type === 'tool_execution_done' && e.receipt.id === 'u1',
+    );
+    expect(askDoneEv).toBeDefined();
+    expect(JSON.stringify(askDoneEv)).not.toContain(
+      'sk-secret-token-1234567890abcdef',
+    );
+    expect(JSON.stringify(askDoneEv)).not.toContain('asksecret');
+    expect(JSON.stringify(res.receipts[1]?.data)).not.toContain('asksecret');
+
+    // Unknown tool preserves its tool name (NOT forged 'read_page') AND emits tool_execution_done
+    const badDoneEv = events.find(
+      (e) => e.type === 'tool_execution_done' && e.receipt.id === 'bad1',
+    );
+    expect(badDoneEv).toBeDefined();
+    if (badDoneEv?.type === 'tool_execution_done') {
+      expect(badDoneEv.receipt.tool).toBe('eval_js');
+      expect(badDoneEv.receipt.errorCode).toBe('UNKNOWN_TOOL');
+    }
+    expect(res.receipts[2]?.tool).toBe('eval_js');
+  });
+
+  it('propagates LlmError.remediationHint, wires attach_tab/detach_tab/clear_session RPCs, and re-checks idleAttachedTabs for incognito/domain policy', async () => {
+    mockTabsApi({
+      10: { url: 'https://app.example.com/' },
+      20: { url: 'https://outside.example/page', incognito: false },
+      99: { url: 'https://private.example.com/', incognito: true },
+    });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    // 1. remediationHint propagation on run_error and RunResult
+    const events: OrchestratorEvent[] = [];
+    const hintOrch = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      dnr,
+      onEvent: (e) => events.push(e),
+    });
+    const errRes = await hintOrch.run({
+      sessionId: 'sess-remediation',
+      goal: 'Trigger 403 hint',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          {
+            error: {
+              code: 'FORBIDDEN',
+              message: 'Origin rejected',
+              retryable: false,
+              status: 403,
+              remediationHint: OLLAMA_403_REMEDIATION_HINT,
+            },
+          },
+        ],
+      },
+    });
+    expect(errRes.status).toBe('error');
+    expect(errRes.remediationHint).toBe(OLLAMA_403_REMEDIATION_HINT);
+    const runErrEv = events.find((e) => e.type === 'run_error');
+    expect(runErrEv?.type === 'run_error' && runErrEv.remediationHint).toBe(
+      OLLAMA_403_REMEDIATION_HINT,
+    );
+
+    // 2. attach_tab / detach_tab / clear_session control RPCs
+    const modeStore = new SessionModeStore();
+    const unregister = registerBackgroundRpc(driver, modeStore);
+    vi.spyOn(fakeBrowser.runtime, 'sendMessage').mockImplementation(
+      ((msg: unknown) =>
+        new Promise((resolve) => {
+          void fakeBrowser.runtime.onMessage.trigger(
+            msg,
+            {
+              id: fakeBrowser.runtime.id,
+              url: fakeBrowser.runtime.getURL('sidepanel.html'),
+            },
+            resolve,
+          );
+        })) as typeof fakeBrowser.runtime.sendMessage,
+    );
+    try {
+      const rpcDriver = createRpcBrowserDriver('sess-ctrl-wire', () => 'act');
+      await rpcDriver.setSessionMode('act');
+      expect(await modeStore.getMode('sess-ctrl-wire')).toBe('act');
+      await rpcDriver.attachTab(10);
+      expect(driver.attachTab).toHaveBeenCalledWith(10);
+      expect(rpcDriver.getAttachedTabs().has(10)).toBe(true);
+      await rpcDriver.detachTab(10);
+      expect(driver.detachTab).toHaveBeenCalledWith(10);
+      expect(rpcDriver.getAttachedTabs().has(10)).toBe(false);
+      await rpcDriver.clearSession();
+      expect(await modeStore.getMode('sess-ctrl-wire')).toBe('read');
+    } finally {
+      unregister();
+    }
+
+    // 3. idleAttachedTabs incognito propagation (INV-006) + domainPolicy re-check
+    const sessionSetSpy = vi.spyOn(fakeBrowser.storage.session, 'set');
+    const incogIdleOrch = new AgentOrchestrator({ driver, sessionStore, dnr });
+    await incogIdleOrch.attachTab(99);
+    const incogRun = await incogIdleOrch.run({
+      sessionId: 'sess-idle-incog',
+      goal: 'Adopt idle incognito tab',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'mock',
+      mockScript: { turns: [{ text: 'Done.', finishReason: 'stop' }] },
+    });
+    expect(incogRun.hasIncognitoTab).toBe(true);
+    expect(incogRun.attachedTabIds).toContain(99);
+    expect(sessionSetSpy).not.toHaveBeenCalled();
+
+    const policyIdleOrch = new AgentOrchestrator({ driver, sessionStore, dnr });
+    await policyIdleOrch.attachTab(20);
+    await expect(
+      policyIdleOrch.run({
+        sessionId: 'sess-idle-blocked',
+        goal: 'Fail on blocked idle tab',
+        tabId: 10,
+        mode: 'read',
+        domainPolicy: { allowlist: ['app.example.com'] },
+        providerId: 'mock',
+      }),
+    ).rejects.toBeInstanceOf(AgentDomainBlockedError);
+  });
+
+  it('INV-004: scrubs opaque active BYOK apiKey/header secrets from ask_user replies across hitl_resolved, receipts, checkpoints, and LLM requests while preserving legitimate replies', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const opaqueApiKey = 'opaque-custom-key-9911';
+    const opaqueHeaderSecret = 'opaque-hdr-secret-7733';
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const events: OrchestratorEvent[] = [];
+
+    let askCount = 0;
+    const orch = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          seenRequests.push(structuredClone(req));
+          return baseClient.stream(req);
+        }),
+        complete: baseClient.complete,
+      },
+      onHitlRequest: async () => {
+        askCount += 1;
+        if (askCount === 1) {
+          return {
+            approved: true,
+            userResponse: `${opaqueApiKey} and ${opaqueHeaderSecret}`,
+          };
+        }
+        return { approved: true, userResponse: 'staging' };
+      },
+      onEvent: (e) => events.push(e),
+    });
+
+    const res = await orch.run({
+      sessionId: 'sess-opaque-ask',
+      goal: 'Handle opaque secret in ask_user safely',
+      tabId: 10,
+      mode: 'read',
+      target: {
+        wire: 'mock',
+        baseUrl: '',
+        model: 'mock-model',
+        apiKey: opaqueApiKey,
+        headers: { 'x-custom-auth': opaqueHeaderSecret },
+        providerId: 'mock',
+      },
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'u1', name: 'ask_user', arguments: { prompt: 'Input 1?' } },
+            ],
+          },
+          {
+            toolCalls: [
+              { id: 'u2', name: 'ask_user', arguments: { prompt: 'Env?' } },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+
+    // 1. Neither opaque secret ever appears in events (hitl_resolved/tool_execution_done),
+    //    receipts, checkpoints, session storage, or LLM requests!
+    const serializedEvents = JSON.stringify(events);
+    const serializedReceipts = JSON.stringify(res.receipts);
+    const serializedRequestMessages = JSON.stringify(
+      seenRequests.map((r) => r.messages),
+    );
+    const loadedCheckpoint =
+      await sessionStore.loadCheckpoint('sess-opaque-ask');
+    const serializedCheckpoint = JSON.stringify(loadedCheckpoint);
+    const sessionDump = JSON.stringify(
+      await fakeBrowser.storage.session.get(null),
+    );
+
+    for (const secret of [opaqueApiKey, opaqueHeaderSecret]) {
+      expect(serializedEvents).not.toContain(secret);
+      expect(serializedReceipts).not.toContain(secret);
+      expect(serializedRequestMessages).not.toContain(secret);
+      expect(serializedCheckpoint).not.toContain(secret);
+      expect(sessionDump).not.toContain(secret);
+    }
+
+    // 2. hitl_resolved omits raw userResponse even for legitimate replies
+    const resolvedEvents = events.filter((e) => e.type === 'hitl_resolved');
+    expect(resolvedEvents).toHaveLength(2);
+    for (const ev of resolvedEvents) {
+      if (ev.type === 'hitl_resolved') {
+        expect(ev.decision).toEqual({ approved: true });
+      }
+    }
+
+    // 3. receipt.data stores safe placeholder instead of raw reply
+    expect(res.receipts[0]?.data).toEqual({
+      ok: true,
+      response: '[User reply hidden]',
+    });
+    expect(res.receipts[1]?.data).toEqual({
+      ok: true,
+      response: '[User reply hidden]',
+    });
+
+    // 4. Legitimate non-secret reply 'staging' still reaches the LLM in Turn 3
+    const turn3ToolMsgs =
+      seenRequests[2]?.messages.filter((m) => m.role === 'tool') ?? [];
+    expect(
+      turn3ToolMsgs.some(
+        (m) => m.role === 'tool' && m.content.includes('staging'),
+      ),
+    ).toBe(true);
+  });
+
+  it('INV-004: scrubs opaque inactive provider keys stored in VaultStore when entered in ask_user', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const vaultStore = new VaultStore();
+    await vaultStore.initializeVault('vault-pass-multi');
+    const activeProviderKey = 'opaque-provider-a-1111';
+    const inactiveProviderKey = 'opaque-provider-b-2222';
+    const inactiveHeaderKey = 'opaque-provider-b-hdr-3333';
+    await vaultStore.setCredential({
+      providerId: 'openai-responses',
+      apiKey: activeProviderKey,
+    });
+    await vaultStore.setCredential({
+      providerId: 'anthropic',
+      apiKey: inactiveProviderKey,
+      headers: { 'x-secondary-secret': inactiveHeaderKey },
+    });
+
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const events: OrchestratorEvent[] = [];
+
+    const orch = new AgentOrchestrator({
+      driver,
+      vaultStore,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          seenRequests.push(structuredClone(req));
+          return baseClient.stream({
+            ...req,
+            target: {
+              wire: 'mock',
+              baseUrl: '',
+              model: 'mock-model',
+              providerId: 'mock',
+            },
+          });
+        }),
+        complete: baseClient.complete,
+      },
+      onHitlRequest: async () => ({
+        approved: true,
+        userResponse: `${inactiveProviderKey} and ${inactiveHeaderKey}`,
+      }),
+      onEvent: (e) => events.push(e),
+    });
+
+    const res = await orch.run({
+      sessionId: 'sess-multi-vault-ask',
+      goal: 'Protect inactive provider vault secrets in ask_user',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'openai-responses',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'u1', name: 'ask_user', arguments: { prompt: 'Secret?' } },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    const serializedEvents = JSON.stringify(events);
+    const serializedReceipts = JSON.stringify(res.receipts);
+    const serializedRequestMessages = JSON.stringify(
+      seenRequests.map((r) => r.messages),
+    );
+    const serializedCheckpoint = JSON.stringify(
+      await sessionStore.loadCheckpoint('sess-multi-vault-ask'),
+    );
+
+    for (const secret of [inactiveProviderKey, inactiveHeaderKey]) {
+      expect(serializedEvents).not.toContain(secret);
+      expect(serializedReceipts).not.toContain(secret);
+      expect(serializedRequestMessages).not.toContain(secret);
+      expect(serializedCheckpoint).not.toContain(secret);
+    }
+    expect(res.receipts[0]?.data).toEqual({
+      ok: true,
+      response: '[User reply hidden]',
+    });
+  });
+
+  it('INV-004: refreshes vault secrets at ask_user resolution time to scrub keys added mid-run', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const vaultStore = new VaultStore();
+    await vaultStore.initializeVault('vault-pass-midrun');
+    await vaultStore.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'opaque-initial-key-0001',
+    });
+
+    const midRunAddedKey = 'opaque-added-midrun-8844';
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const events: OrchestratorEvent[] = [];
+
+    const orch = new AgentOrchestrator({
+      driver,
+      vaultStore,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          seenRequests.push(structuredClone(req));
+          return baseClient.stream({
+            ...req,
+            target: {
+              wire: 'mock',
+              baseUrl: '',
+              model: 'mock-model',
+              providerId: 'mock',
+            },
+          });
+        }),
+        complete: baseClient.complete,
+      },
+      onHitlRequest: async () => {
+        // User adds/rotates Provider B's key in SettingsDrawer WHILE run is active
+        await vaultStore.setCredential({
+          providerId: 'anthropic',
+          apiKey: midRunAddedKey,
+        });
+        return {
+          approved: true,
+          userResponse: midRunAddedKey,
+        };
+      },
+      onEvent: (e) => events.push(e),
+    });
+
+    const res = await orch.run({
+      sessionId: 'sess-midrun-vault-ask',
+      goal: 'Refresh vault secrets at ask_user resolution time',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'openai-responses',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'u1', name: 'ask_user', arguments: { prompt: 'Secret?' } },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    const serializedEvents = JSON.stringify(events);
+    const serializedReceipts = JSON.stringify(res.receipts);
+    const serializedRequestMessages = JSON.stringify(
+      seenRequests.map((r) => r.messages),
+    );
+    const serializedCheckpoint = JSON.stringify(
+      await sessionStore.loadCheckpoint('sess-midrun-vault-ask'),
+    );
+
+    expect(serializedEvents).not.toContain(midRunAddedKey);
+    expect(serializedReceipts).not.toContain(midRunAddedKey);
+    expect(serializedRequestMessages).not.toContain(midRunAddedKey);
+    expect(serializedCheckpoint).not.toContain(midRunAddedKey);
+    expect(res.receipts[0]?.data).toEqual({
+      ok: true,
+      response: '[User reply hidden]',
+    });
+  });
+
+  it('INV-004: fails closed in ask_user when vault auto-locks mid-run before ask_user resolves', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const vaultStore = new VaultStore();
+    await vaultStore.initializeVault('vault-pass-autolock');
+    await vaultStore.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'opaque-initial-key-0002',
+    });
+
+    const lockedSecretKey = 'opaque-locked-secret-6655';
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const events: OrchestratorEvent[] = [];
+
+    const orch = new AgentOrchestrator({
+      driver,
+      vaultStore,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          seenRequests.push(structuredClone(req));
+          return baseClient.stream({
+            ...req,
+            target: {
+              wire: 'mock',
+              baseUrl: '',
+              model: 'mock-model',
+              providerId: 'mock',
+            },
+          });
+        }),
+        complete: baseClient.complete,
+      },
+      onHitlRequest: async () => {
+        // Provider B key is saved mid-run, then vault locks BEFORE ask_user resolves
+        await vaultStore.setCredential({
+          providerId: 'anthropic',
+          apiKey: lockedSecretKey,
+        });
+        await vaultStore.lock();
+        return {
+          approved: true,
+          userResponse: lockedSecretKey,
+        };
+      },
+      onEvent: (e) => events.push(e),
+    });
+
+    const res = await orch.run({
+      sessionId: 'sess-locked-midrun-ask',
+      goal: 'Fail closed when vault locks mid-run before ask_user resolves',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'openai-responses',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'u1', name: 'ask_user', arguments: { prompt: 'Secret?' } },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    const serializedEvents = JSON.stringify(events);
+    const serializedReceipts = JSON.stringify(res.receipts);
+    const serializedRequestMessages = JSON.stringify(
+      seenRequests.map((r) => r.messages),
+    );
+    const serializedCheckpoint = JSON.stringify(
+      await sessionStore.loadCheckpoint('sess-locked-midrun-ask'),
+    );
+
+    expect(serializedEvents).not.toContain(lockedSecretKey);
+    expect(serializedReceipts).not.toContain(lockedSecretKey);
+    expect(serializedRequestMessages).not.toContain(lockedSecretKey);
+    expect(serializedCheckpoint).not.toContain(lockedSecretKey);
+    expect(serializedRequestMessages).toContain(
+      'withheld because vault is locked',
+    );
+    expect(res.receipts[0]?.data).toEqual({
+      ok: true,
+      response: '[User reply hidden]',
+    });
+  });
+
+  it('INV-004: fails closed (complete === false) when getCredential throws transient/unexpected error', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const vaultStore = new VaultStore();
+    await vaultStore.initializeVault('vault-pass-read-err');
+    await vaultStore.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'opaque-initial-key-0003',
+    });
+
+    const origGetCredential = vaultStore.getCredential.bind(vaultStore);
+    vi.spyOn(vaultStore, 'getCredential').mockImplementation(async (id) => {
+      if (id === 'anthropic') {
+        throw new Error('storage read unavailable');
+      }
+      return origGetCredential(id);
+    });
+
+    const { initializeRunStateAndTarget } = await import(
+      '../src/agent/rpc-driver'
+    );
+    const { PromptFramer } = await import('../src/safety/prompt-framing');
+    const { runState } = await initializeRunStateAndTarget({
+      sessionId: 'sess-direct-complete-check',
+      mode: 'read',
+      domainPolicy: {},
+      promptFramer: new PromptFramer(),
+      customDriver: driver,
+      vaultStore,
+      options: { providerId: 'openai-responses' },
+      setRun: () => {},
+    });
+    const secretState = await runState.getActiveSecrets();
+    expect(secretState.complete).toBe(false);
+
+    const opaqueB = 'opaque-unreadable-b-5544';
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const events: OrchestratorEvent[] = [];
+
+    const orch = new AgentOrchestrator({
+      driver,
+      vaultStore,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          seenRequests.push(structuredClone(req));
+          return baseClient.stream({
+            ...req,
+            target: {
+              wire: 'mock',
+              baseUrl: '',
+              model: 'mock-model',
+              providerId: 'mock',
+            },
+          });
+        }),
+        complete: baseClient.complete,
+      },
+      onHitlRequest: async () => ({
+        approved: true,
+        userResponse: opaqueB,
+      }),
+      onEvent: (e) => events.push(e),
+    });
+
+    const res = await orch.run({
+      sessionId: 'sess-transient-vault-err',
+      goal: 'Fail closed on unexpected getCredential rejection',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'openai-responses',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'u1', name: 'ask_user', arguments: { prompt: 'Secret?' } },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    const serializedEvents = JSON.stringify(events);
+    const serializedReceipts = JSON.stringify(res.receipts);
+    const serializedRequestMessages = JSON.stringify(
+      seenRequests.map((r) => r.messages),
+    );
+    const serializedCheckpoint = JSON.stringify(
+      await sessionStore.loadCheckpoint('sess-transient-vault-err'),
+    );
+
+    expect(serializedEvents).not.toContain(opaqueB);
+    expect(serializedReceipts).not.toContain(opaqueB);
+    expect(serializedRequestMessages).not.toContain(opaqueB);
+    expect(serializedCheckpoint).not.toContain(opaqueB);
+    expect(serializedRequestMessages).toContain(
+      'withheld because vault is locked',
+    );
   });
 });

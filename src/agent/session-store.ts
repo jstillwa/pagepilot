@@ -2,11 +2,15 @@ import { browser } from 'wxt/browser';
 import type { AgentMode, CompiledToolName } from '../driver/types';
 import type { LlmMessage } from '../llm/types';
 import { redactLogPayload, redactReceipt } from '../safety/redactor';
-import type { StorageAreaLike } from '../vault/vault-store';
+import { isNonEmptyString, isPlainObject } from '../shared/guards';
+import {
+  applyTrustedContextsAccessLevel,
+  type StorageAreaLike,
+} from '../vault/storage-access';
 
 export const SESSION_CHECKPOINT_PREFIX = 'byok_agent_checkpoint_';
-export const SESSION_INDEXED_DB_NAME = 'byok-agent-sessions';
-export const SESSION_INDEXED_DB_STORE = 'checkpoints';
+const SESSION_INDEXED_DB_NAME = 'byok-agent-sessions';
+const SESSION_INDEXED_DB_STORE = 'checkpoints';
 
 export type AgentRunStatus =
   | 'idle'
@@ -19,10 +23,18 @@ export type AgentRunStatus =
   | 'aborted'
   | 'error';
 
+const RESUMABLE_STATUSES: ReadonlySet<AgentRunStatus> = new Set([
+  'running',
+  'paused',
+  'awaiting_confirmation',
+  'awaiting_takeover',
+  'awaiting_user_input',
+]);
+
 export interface CheckpointToolReceipt {
   readonly id: string;
   readonly turn: number;
-  readonly tool: CompiledToolName;
+  readonly tool: CompiledToolName | (string & {});
   readonly tabId?: number;
   readonly ok: boolean;
   readonly summary: string;
@@ -66,9 +78,7 @@ export interface SessionIndexedDbAdapter {
 }
 
 export interface AgentSessionStoreDependencies {
-  sessionStorage?: StorageAreaLike;
-  indexedDb?: SessionIndexedDbAdapter | null;
-  idbFactory?: IDBFactory;
+  readonly indexedDb?: SessionIndexedDbAdapter | null;
 }
 
 function getStorageKey(sessionId: string): string {
@@ -76,170 +86,141 @@ function getStorageKey(sessionId: string): string {
 }
 
 function assertValidSessionId(sessionId: string): void {
-  if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+  if (!isNonEmptyString(sessionId)) {
     throw new Error('sessionId must be a non-empty string.');
   }
 }
 
-function redactCheckpoint(checkpoint: SessionCheckpoint): SessionCheckpoint {
-  const sanitizedMessages = checkpoint.messages.map((msg) =>
-    redactLogPayload(msg),
-  );
-  const sanitizedReceipts = checkpoint.receipts.map((receipt) =>
-    redactReceipt(receipt),
-  );
+function redactCheckpoint(cp: SessionCheckpoint): SessionCheckpoint {
+  const sanitizedMessages = cp.messages.map((msg) => redactLogPayload(msg));
+  const sanitizedReceipts = cp.receipts.map((rcpt) => redactReceipt(rcpt));
   const sanitizedMeta = redactLogPayload({
-    goal: checkpoint.goal,
-    mode: checkpoint.mode,
-    status: checkpoint.status,
-    attachedTabIds: [...checkpoint.attachedTabIds],
-    ...(checkpoint.activeTabId !== undefined
-      ? { activeTabId: checkpoint.activeTabId }
-      : {}),
-    hasIncognitoTab: checkpoint.hasIncognitoTab,
-    turnCount: checkpoint.turnCount,
-    consecutiveErrors: checkpoint.consecutiveErrors,
-    noEffectByRef: { ...checkpoint.noEffectByRef },
-    messageTurns: [...checkpoint.messageTurns],
-    ...(checkpoint.stopReason !== undefined
-      ? { stopReason: checkpoint.stopReason }
-      : {}),
-    createdAt: checkpoint.createdAt,
-    updatedAt: checkpoint.updatedAt,
+    goal: cp.goal,
+    mode: cp.mode,
+    status: cp.status,
+    attachedTabIds: [...cp.attachedTabIds],
+    ...(cp.activeTabId !== undefined ? { activeTabId: cp.activeTabId } : {}),
+    hasIncognitoTab: cp.hasIncognitoTab,
+    turnCount: cp.turnCount,
+    consecutiveErrors: cp.consecutiveErrors,
+    noEffectByRef: { ...cp.noEffectByRef },
+    messageTurns: [...cp.messageTurns],
+    ...(cp.stopReason !== undefined ? { stopReason: cp.stopReason } : {}),
+    createdAt: cp.createdAt,
+    updatedAt: cp.updatedAt,
   });
   return {
     ...sanitizedMeta,
-    sessionId: checkpoint.sessionId,
-    ...(checkpoint.promptNonce !== undefined
-      ? { promptNonce: checkpoint.promptNonce }
-      : {}),
+    sessionId: cp.sessionId,
+    ...(cp.promptNonce !== undefined ? { promptNonce: cp.promptNonce } : {}),
     messages: sanitizedMessages,
     receipts: sanitizedReceipts,
   };
 }
 
 function isSessionCheckpoint(value: unknown): value is SessionCheckpoint {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
-  }
-  const obj = value as Record<string, unknown>;
+  if (!isPlainObject(value)) return false;
   return (
-    typeof obj.sessionId === 'string' &&
-    typeof obj.goal === 'string' &&
-    (obj.mode === 'read' || obj.mode === 'act') &&
-    Array.isArray(obj.messages) &&
-    Array.isArray(obj.receipts)
+    typeof value.sessionId === 'string' &&
+    typeof value.goal === 'string' &&
+    (value.mode === 'read' || value.mode === 'act') &&
+    Array.isArray(value.messages) &&
+    Array.isArray(value.receipts)
   );
 }
 
-async function applyTrustedContextsAccessLevel(
-  area: Pick<StorageAreaLike, 'setAccessLevel'> | undefined,
-): Promise<void> {
-  if (!area || typeof area.setAccessLevel !== 'function') {
-    return;
-  }
-  try {
-    await area.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
-  } catch {
-    // Ignore when setAccessLevel is unavailable in the host environment.
-  }
-}
-
-export function createBrowserIndexedDbAdapter(
+function createBrowserIndexedDbAdapter(
   factory: IDBFactory,
-  dbName = SESSION_INDEXED_DB_NAME,
-  storeName = SESSION_INDEXED_DB_STORE,
 ): SessionIndexedDbAdapter {
   let dbPromise: Promise<IDBDatabase> | null = null;
 
   const openDb = (): Promise<IDBDatabase> => {
     if (dbPromise) return dbPromise;
     dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-      const request = factory.open(dbName, 1);
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains(storeName)) {
-          db.createObjectStore(storeName, { keyPath: 'sessionId' });
+      const req = factory.open(SESSION_INDEXED_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(SESSION_INDEXED_DB_STORE)) {
+          db.createObjectStore(SESSION_INDEXED_DB_STORE, {
+            keyPath: 'sessionId',
+          });
         }
       };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => {
         dbPromise = null;
-        reject(request.error ?? new Error('Failed to open IndexedDB.'));
+        reject(req.error ?? new Error('Failed to open IndexedDB.'));
       };
     });
     return dbPromise;
   };
 
+  const runTx = async <T>(
+    mode: IDBTransactionMode,
+    label: string,
+    op: (store: IDBObjectStore) => IDBRequest | undefined,
+    mapResult?: (val: unknown) => T,
+  ): Promise<T> => {
+    const db = await openDb();
+    return new Promise<T>((resolve, reject) => {
+      const tx = db.transaction(SESSION_INDEXED_DB_STORE, mode);
+      const req = op(tx.objectStore(SESSION_INDEXED_DB_STORE));
+      if (mode === 'readonly' && req) {
+        req.onsuccess = () =>
+          resolve(mapResult ? mapResult(req.result) : (req.result as T));
+        req.onerror = () =>
+          reject(req.error ?? new Error(`IndexedDB ${label} failed.`));
+      } else {
+        tx.oncomplete = () => resolve(undefined as T);
+        tx.onerror = () =>
+          reject(tx.error ?? new Error(`IndexedDB ${label} failed.`));
+        tx.onabort = () =>
+          reject(tx.error ?? new Error(`IndexedDB ${label} aborted.`));
+      }
+    });
+  };
+
   return {
-    async put(checkpoint: SessionCheckpoint): Promise<void> {
-      const db = await openDb();
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readwrite');
-        tx.objectStore(storeName).put(checkpoint);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () =>
-          reject(tx.error ?? new Error('IndexedDB put failed.'));
-        tx.onabort = () =>
-          reject(tx.error ?? new Error('IndexedDB put aborted.'));
-      });
-    },
-
-    async get(sessionId: string): Promise<SessionCheckpoint | null> {
-      const db = await openDb();
-      return new Promise<SessionCheckpoint | null>((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readonly');
-        const req = tx.objectStore(storeName).get(sessionId);
-        req.onsuccess = () => {
-          const val = req.result;
-          resolve(isSessionCheckpoint(val) ? val : null);
-        };
-        req.onerror = () =>
-          reject(req.error ?? new Error('IndexedDB get failed.'));
-      });
-    },
-
-    async delete(sessionId: string): Promise<void> {
-      const db = await openDb();
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readwrite');
-        tx.objectStore(storeName).delete(sessionId);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () =>
-          reject(tx.error ?? new Error('IndexedDB delete failed.'));
-        tx.onabort = () =>
-          reject(tx.error ?? new Error('IndexedDB delete aborted.'));
-      });
-    },
-
-    async getAll(): Promise<SessionCheckpoint[]> {
-      const db = await openDb();
-      return new Promise<SessionCheckpoint[]>((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readonly');
-        const req = tx.objectStore(storeName).getAll();
-        req.onsuccess = () => {
-          const raw = Array.isArray(req.result) ? req.result : [];
-          resolve(raw.filter(isSessionCheckpoint));
-        };
-        req.onerror = () =>
-          reject(req.error ?? new Error('IndexedDB getAll failed.'));
-      });
-    },
+    put: (cp) =>
+      runTx('readwrite', 'put', (s) => {
+        s.put(cp);
+        return undefined;
+      }),
+    get: (id) =>
+      runTx(
+        'readonly',
+        'get',
+        (s) => s.get(id),
+        (v) => (isSessionCheckpoint(v) ? v : null),
+      ),
+    delete: (id) =>
+      runTx('readwrite', 'delete', (s) => {
+        s.delete(id);
+        return undefined;
+      }),
+    getAll: () =>
+      runTx(
+        'readonly',
+        'getAll',
+        (s) => s.getAll(),
+        (v) => (Array.isArray(v) ? v.filter(isSessionCheckpoint) : []),
+      ),
   };
 }
 
 export class AgentSessionStore {
   private readonly sessionStorage: StorageAreaLike;
   private readonly indexedDb: SessionIndexedDbAdapter | null;
-  private readonly writeQueues = new Map<string, Promise<unknown>>();
+  private readonly writeQueues = new Map<string, Promise<void>>();
   private readonly memoryOnlySessions = new Map<string, SessionCheckpoint>();
+  private accessLevelApplied = false;
 
   constructor(deps: AgentSessionStoreDependencies = {}) {
-    this.sessionStorage = deps.sessionStorage ?? browser.storage.session;
+    this.sessionStorage = browser.storage.session;
     if (deps.indexedDb !== undefined) {
       this.indexedDb = deps.indexedDb;
     } else {
-      const idb = deps.idbFactory ?? globalThis.indexedDB;
+      const idb = globalThis.indexedDB;
       this.indexedDb =
         idb && typeof idb.open === 'function'
           ? createBrowserIndexedDbAdapter(idb)
@@ -250,12 +231,41 @@ export class AgentSessionStore {
   private enqueue<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.writeQueues.get(sessionId) ?? Promise.resolve();
     const next = prev.then(fn, fn);
-    const tail = next.then(
-      () => undefined,
-      () => undefined,
-    );
+    let tail!: Promise<void>;
+    const cleanup = () => {
+      if (this.writeQueues.get(sessionId) === tail) {
+        this.writeQueues.delete(sessionId);
+      }
+    };
+    tail = next.then(cleanup, cleanup);
     this.writeQueues.set(sessionId, tail);
     return next;
+  }
+
+  private async ensureAccessLevel(): Promise<void> {
+    if (this.accessLevelApplied) return;
+    if (await applyTrustedContextsAccessLevel(this.sessionStorage)) {
+      this.accessLevelApplied = true;
+    }
+  }
+
+  private async purgePersisted(sessionId: string): Promise<void> {
+    await this.sessionStorage.remove(getStorageKey(sessionId)).catch(() => {});
+    if (this.indexedDb) {
+      await this.indexedDb.delete(sessionId).catch(() => {});
+    }
+  }
+
+  private async resolveLoadedCheckpoint(
+    sessionId: string,
+    candidate: unknown,
+  ): Promise<SessionCheckpoint | null> {
+    if (!isSessionCheckpoint(candidate)) return null;
+    if (candidate.hasIncognitoTab) {
+      await this.purgePersisted(sessionId);
+      return null;
+    }
+    return structuredClone(candidate);
   }
 
   /**
@@ -284,7 +294,7 @@ export class AgentSessionStore {
 
       this.memoryOnlySessions.delete(sanitized.sessionId);
 
-      await applyTrustedContextsAccessLevel(this.sessionStorage);
+      await this.ensureAccessLevel();
       await this.sessionStorage.set({
         [getStorageKey(sanitized.sessionId)]: sanitized,
       });
@@ -304,49 +314,37 @@ export class AgentSessionStore {
     });
   }
 
-  private async purgePersisted(sessionId: string): Promise<void> {
-    await this.sessionStorage.remove(getStorageKey(sessionId)).catch(() => {});
-    if (this.indexedDb) {
-      await this.indexedDb.delete(sessionId).catch(() => {});
-    }
-  }
-
   async loadCheckpoint(sessionId: string): Promise<SessionCheckpoint | null> {
     assertValidSessionId(sessionId);
 
-    const inMemory = this.memoryOnlySessions.get(sessionId);
-    if (inMemory) {
-      return structuredClone(inMemory);
-    }
+    return this.enqueue(sessionId, async () => {
+      const inMemory = this.memoryOnlySessions.get(sessionId);
+      if (inMemory) return structuredClone(inMemory);
 
-    const key = getStorageKey(sessionId);
-    const sessionRes = await this.sessionStorage.get(key);
-    const fromSession = sessionRes[key];
-    if (isSessionCheckpoint(fromSession)) {
-      if (fromSession.hasIncognitoTab) {
-        await this.purgePersisted(sessionId);
-        return null;
+      const key = getStorageKey(sessionId);
+      const sessionRes = await this.sessionStorage.get(key);
+      const fromSession = await this.resolveLoadedCheckpoint(
+        sessionId,
+        sessionRes[key],
+      );
+      if (fromSession) return fromSession;
+
+      if (this.indexedDb) {
+        return this.resolveLoadedCheckpoint(
+          sessionId,
+          await this.indexedDb.get(sessionId),
+        );
       }
-      return structuredClone(fromSession);
-    }
-
-    if (this.indexedDb) {
-      const fromIdb = await this.indexedDb.get(sessionId);
-      if (fromIdb) {
-        if (fromIdb.hasIncognitoTab) {
-          await this.purgePersisted(sessionId);
-          return null;
-        }
-        return structuredClone(fromIdb);
-      }
-    }
-
-    return null;
+      return null;
+    });
   }
 
   async listCheckpoints(): Promise<SessionCheckpoint[]> {
-    const byId = new Map<string, SessionCheckpoint>();
+    while (this.writeQueues.size > 0) {
+      await Promise.all(this.writeQueues.values());
+    }
 
+    const byId = new Map<string, SessionCheckpoint>();
     const allSession = await this.sessionStorage.get(null);
     for (const [key, val] of Object.entries(allSession)) {
       if (
@@ -354,22 +352,30 @@ export class AgentSessionStore {
         isSessionCheckpoint(val) &&
         !val.hasIncognitoTab
       ) {
-        byId.set(val.sessionId, val);
+        byId.set(val.sessionId, structuredClone(val));
       }
     }
 
     if (this.indexedDb) {
-      const allIdb = await this.indexedDb.getAll();
-      for (const cp of allIdb) {
+      for (const cp of await this.indexedDb.getAll()) {
         if (cp.hasIncognitoTab) continue;
         const existing = byId.get(cp.sessionId);
         if (!existing || cp.updatedAt > existing.updatedAt) {
-          byId.set(cp.sessionId, cp);
+          byId.set(cp.sessionId, structuredClone(cp));
         }
       }
     }
 
     return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  async getLatestResumableCheckpoint(): Promise<SessionCheckpoint | null> {
+    const checkpoints = await this.listCheckpoints();
+    return (
+      checkpoints.find(
+        (cp) => !cp.hasIncognitoTab && RESUMABLE_STATUSES.has(cp.status),
+      ) ?? null
+    );
   }
 
   async deleteCheckpoint(sessionId: string): Promise<void> {
