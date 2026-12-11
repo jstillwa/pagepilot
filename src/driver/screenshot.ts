@@ -26,6 +26,7 @@ export interface ScreenshotRuntimeDeps {
     options: { format: 'png' | 'jpeg'; quality?: number },
   ) => Promise<string>;
   getTab?: (tabId: number) => Promise<{ windowId?: number }>;
+  afterCapture?: () => Promise<void>;
 }
 
 function decodeDataUrlToBlob(dataUrl: string): Blob {
@@ -210,6 +211,10 @@ export async function captureAndMaskScreenshot(
   const rawDataUrl = await captureTab(tab.windowId, {
     format: 'png',
   });
+
+  if (deps?.afterCapture) {
+    await deps.afterCapture();
+  }
 
   return processScreenshotDataUrl(rawDataUrl, options, deps);
 }

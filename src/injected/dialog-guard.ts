@@ -68,6 +68,22 @@ export function installDialogGuard(
     }
   };
 
+  const sanitizeDialogText = (raw: unknown): string => {
+    if (raw === undefined || raw === null) return '';
+    let text = String(raw);
+    // Redact sensitive URL query parameters (token, key, secret, auth, code, password, session, sig).
+    text = text.replace(
+      /([?&](?:token|key|secret|auth|code|password|passwd|session|sig)=)([^&\s]+)/gi,
+      '$1[REDACTED]',
+    );
+    // Redact Bearer / Basic auth tokens if embedded in dialog text.
+    text = text.replace(
+      /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+      '$1 [REDACTED]',
+    );
+    return text.slice(0, 500);
+  };
+
   host.__byokDialogGuard = state;
 
   host.alert = (message?: unknown) => {
@@ -77,7 +93,7 @@ export function installDialogGuard(
     }
     pushEvent({
       kind: 'alert',
-      message: message === undefined ? '' : String(message),
+      message: sanitizeDialogText(message),
       returnValue: false,
       timestamp: Date.now(),
     });
@@ -89,7 +105,7 @@ export function installDialogGuard(
     }
     pushEvent({
       kind: 'confirm',
-      message: message === undefined ? '' : String(message),
+      message: sanitizeDialogText(message),
       returnValue: false,
       timestamp: Date.now(),
     });
@@ -102,10 +118,14 @@ export function installDialogGuard(
         ? state.originalPrompt(message, defaultText)
         : null;
     }
+    const hasDefault =
+      defaultText !== undefined &&
+      defaultText !== null &&
+      String(defaultText).length > 0;
     pushEvent({
       kind: 'prompt',
-      message: message === undefined ? '' : String(message),
-      defaultValue: defaultText === undefined ? undefined : String(defaultText),
+      message: sanitizeDialogText(message),
+      ...(hasDefault ? { defaultValue: '[REDACTED]' } : {}),
       returnValue: null,
       timestamp: Date.now(),
     });

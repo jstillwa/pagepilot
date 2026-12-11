@@ -335,4 +335,28 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
       'Last Child',
     ]);
   });
+
+  it('suppresses descendant text nodes of sensitive textarea and contenteditable elements from snapshot.tree (INV-007)', () => {
+    document.body.innerHTML = `
+      <form>
+        <label for="api-key">API Key</label>
+        <textarea id="api-key" name="api_key">synthetic-secret-123</textarea>
+        <div id="secret_token" contenteditable="true" aria-label="Bearer Token">tok_live_999999</div>
+      </form>
+    `;
+
+    const res = distillFrame({ frameId: 0 });
+    expect(res.skipped).toBe(false);
+    if (res.skipped) return;
+
+    const apiKeyEl = res.elements.find((e) => e.name === 'API Key');
+    expect(apiKeyEl?.sensitive).toBe(true);
+    expect(apiKeyEl?.value).toBe('[REDACTED]');
+
+    const serializedTree = JSON.stringify(res.tree);
+    expect(serializedTree).not.toContain('synthetic-secret-123');
+    expect(serializedTree).not.toContain('tok_live_999999');
+    expect(JSON.stringify(res.elements)).not.toContain('synthetic-secret-123');
+    expect(JSON.stringify(res.elements)).not.toContain('tok_live_999999');
+  });
 });

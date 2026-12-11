@@ -218,6 +218,21 @@ export function distillFrame(
       }
     }
 
+    const ce = el.getAttribute('contenteditable');
+    if (ce === '' || ce === 'true' || (el as HTMLElement).isContentEditable) {
+      const descriptors = [
+        el.getAttribute('name') || '',
+        el.id,
+        el.getAttribute('aria-label') || '',
+      ].join(' ');
+      if (SENSITIVE_NAME_RE.test(descriptors)) {
+        return 'sensitive-field-name';
+      }
+      if (el.textContent && isLuhnValid(el.textContent)) {
+        return 'luhn-card-number';
+      }
+    }
+
     return null;
   };
 
@@ -650,6 +665,7 @@ export function distillFrame(
 
   const elements: DistilledElement[] = [];
   const sensitiveRects: Rect[] = [];
+  const iframeRects: Array<{ url: string; rect: Rect }> = [];
   const scrollContainers: Array<{ ref: string; metrics: ScrollMetrics }> = [];
   const fileInputs: Array<{
     ref: string;
@@ -739,6 +755,11 @@ export function distillFrame(
     if (sensitiveReason && rect.width > 0 && rect.height > 0) {
       sensitiveRects.push(rect);
     }
+    if (tag === 'iframe' && visible && rect.width >= 10 && rect.height >= 10) {
+      const iframeSrc =
+        (el as HTMLIFrameElement).src || el.getAttribute('src') || '';
+      iframeRects.push({ url: iframeSrc, rect });
+    }
 
     const rawRole = getImplicitRole(el);
     const pointerCursor = !parentHasInteractivePointer && hasCursorPointer(el);
@@ -768,7 +789,17 @@ export function distillFrame(
       if (sensitiveReason) {
         if (tag === 'input' && (el as HTMLInputElement).value) {
           value = '[REDACTED]';
-        } else if (tag === 'textarea' && (el as HTMLTextAreaElement).value) {
+        } else if (
+          tag === 'textarea' &&
+          ((el as HTMLTextAreaElement).value || (el.textContent || '').trim())
+        ) {
+          value = '[REDACTED]';
+        } else if (
+          (el.getAttribute('contenteditable') === 'true' ||
+            el.getAttribute('contenteditable') === '' ||
+            (el as HTMLElement).isContentEditable) &&
+          (el.textContent || '').trim()
+        ) {
           value = '[REDACTED]';
         }
       } else if (tag === 'input') {
@@ -931,29 +962,36 @@ export function distillFrame(
     const nextPointerState =
       parentHasInteractivePointer || nativeInteractive || isPointerRoot;
 
-    const sr = getShadowRoot(el);
-    if (sr) {
-      for (const child of sr.root.childNodes) {
-        childNodesResult.push(
-          ...visitNode(child, true, sr.mode, nextPointerState),
-        );
-      }
-    } else if (tag === 'slot') {
-      const assigned = (el as HTMLSlotElement).assignedNodes?.({
-        flatten: true,
-      });
-      const nodes =
-        assigned && assigned.length > 0 ? assigned : Array.from(el.childNodes);
-      for (const child of nodes) {
-        childNodesResult.push(
-          ...visitNode(child, inShadowDom, shadowMode, nextPointerState),
-        );
-      }
-    } else {
-      for (const child of el.childNodes) {
-        childNodesResult.push(
-          ...visitNode(child, inShadowDom, shadowMode, nextPointerState),
-        );
+    // Suppress descendant text nodes of sensitive elements so secrets inside
+    // <textarea name="api_key"> or sensitive contenteditable fields never leak
+    // into snapshot.tree.
+    if (!sensitiveReason) {
+      const sr = getShadowRoot(el);
+      if (sr) {
+        for (const child of sr.root.childNodes) {
+          childNodesResult.push(
+            ...visitNode(child, true, sr.mode, nextPointerState),
+          );
+        }
+      } else if (tag === 'slot') {
+        const assigned = (el as HTMLSlotElement).assignedNodes?.({
+          flatten: true,
+        });
+        const nodes =
+          assigned && assigned.length > 0
+            ? assigned
+            : Array.from(el.childNodes);
+        for (const child of nodes) {
+          childNodesResult.push(
+            ...visitNode(child, inShadowDom, shadowMode, nextPointerState),
+          );
+        }
+      } else {
+        for (const child of el.childNodes) {
+          childNodesResult.push(
+            ...visitNode(child, inShadowDom, shadowMode, nextPointerState),
+          );
+        }
       }
     }
 
@@ -1031,6 +1069,7 @@ export function distillFrame(
     elements,
     tree,
     sensitiveRects,
+    iframeRects,
     scrollContainers,
     fileInputs,
     skippedHiddenCount,

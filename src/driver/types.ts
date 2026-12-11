@@ -123,6 +123,11 @@ export interface FrameViewport {
   devicePixelRatio: number;
 }
 
+export interface FrameIframeRect {
+  url: string;
+  rect: Rect;
+}
+
 export interface FrameSnapshot {
   frameId: number;
   parentFrameId: number;
@@ -133,6 +138,7 @@ export interface FrameSnapshot {
   elements: DistilledElement[];
   tree: AriaTreeNode;
   sensitiveRects: Rect[];
+  iframeRects?: FrameIframeRect[];
   scrollContainers: Array<{ ref: string; metrics: ScrollMetrics }>;
   fileInputs: Array<{
     ref: string;
@@ -345,13 +351,14 @@ export type RpcErrorCode =
   | 'INVALID_PAYLOAD'
   | 'RESTRICTED_SURFACE'
   | 'PERMISSION_DENIED'
+  | 'TAB_NOT_ACTIVE'
   | 'UNAUTHORIZED_SENDER'
   | 'DRIVER_ERROR';
 
 export interface RpcRequest {
   id: string;
   sessionId: string;
-  mode: AgentMode;
+  mode?: AgentMode;
   tool: CompiledToolName;
   tabId?: number;
   payload: unknown;

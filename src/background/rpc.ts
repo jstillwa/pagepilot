@@ -15,12 +15,54 @@ import {
 import {
   DriverPermissionError,
   RestrictedSurfaceError,
+  TabNotActiveError,
 } from '../driver/zero-cdp-driver';
 
 export const RPC_CHANNEL = 'byok:tool-rpc' as const;
+export const CONTROL_RPC_CHANNEL = 'byok:session-control' as const;
 
 export interface RpcEnvelope extends RpcRequest {
   channel: typeof RPC_CHANNEL;
+}
+
+export type SessionControlAction =
+  | 'set_session_mode'
+  | 'get_session_mode'
+  | 'clear_session';
+
+export interface SessionControlEnvelope {
+  channel: typeof CONTROL_RPC_CHANNEL;
+  id: string;
+  action: SessionControlAction;
+  sessionId: string;
+  mode?: AgentMode;
+}
+
+/**
+ * Background-owned authoritative session mode store (INV-003).
+ * Defaults every unknown or newly created sessionId to 'read'.
+ * Only explicit trusted control RPCs may transition a session to 'act'.
+ */
+export class SessionModeStore {
+  private readonly modes = new Map<string, AgentMode>();
+
+  getMode(sessionId: string): AgentMode {
+    return this.modes.get(sessionId) ?? 'read';
+  }
+
+  setMode(sessionId: string, mode: AgentMode): void {
+    if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+      throw new Error('sessionId must be a non-empty string.');
+    }
+    if (mode !== 'read' && mode !== 'act') {
+      throw new Error(`Invalid session mode "${String(mode)}".`);
+    }
+    this.modes.set(sessionId, mode);
+  }
+
+  clearSession(sessionId: string): void {
+    this.modes.delete(sessionId);
+  }
 }
 
 const COMPILED_TOOL_SET: ReadonlySet<string> = new Set(COMPILED_TOOLS);
@@ -39,6 +81,14 @@ export function isRpcEnvelope(value: unknown): value is RpcEnvelope {
   if (!value || typeof value !== 'object') return false;
   const v = value as Record<string, unknown>;
   return v.channel === RPC_CHANNEL && typeof v.id === 'string';
+}
+
+export function isControlRpcEnvelope(
+  value: unknown,
+): value is SessionControlEnvelope {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  return v.channel === CONTROL_RPC_CHANNEL && typeof v.id === 'string';
 }
 
 function getErrorMessage(err: unknown): string {
@@ -127,16 +177,79 @@ function parseFileUploads(raw: unknown): FileUploadPayload[] | null {
   return parsed;
 }
 
+export function handleControlRpc(
+  req: {
+    id: string;
+    action: unknown;
+    sessionId?: unknown;
+    mode?: unknown;
+  },
+  sessionStore: SessionModeStore,
+): RpcResponse {
+  const id = typeof req.id === 'string' ? req.id : '';
+  if (typeof req.sessionId !== 'string' || req.sessionId.trim().length === 0) {
+    return fail(
+      id,
+      'INVALID_PAYLOAD',
+      'Session control RPC requires a non-empty sessionId.',
+    );
+  }
+  const sessionId = req.sessionId;
+
+  switch (req.action) {
+    case 'set_session_mode': {
+      if (req.mode !== 'read' && req.mode !== 'act') {
+        return fail(
+          id,
+          'INVALID_PAYLOAD',
+          'set_session_mode requires mode "read" or "act".',
+        );
+      }
+      sessionStore.setMode(sessionId, req.mode);
+      return {
+        id,
+        ok: true,
+        result: { sessionId, mode: req.mode },
+      };
+    }
+
+    case 'get_session_mode': {
+      return {
+        id,
+        ok: true,
+        result: { sessionId, mode: sessionStore.getMode(sessionId) },
+      };
+    }
+
+    case 'clear_session': {
+      sessionStore.clearSession(sessionId);
+      return {
+        id,
+        ok: true,
+        result: { sessionId, cleared: true },
+      };
+    }
+
+    default:
+      return fail(
+        id,
+        'INVALID_PAYLOAD',
+        `Unknown session control action "${String(req.action)}".`,
+      );
+  }
+}
+
 export async function handleToolRpc(
   req: {
     id: string;
     sessionId?: unknown;
-    mode: AgentMode | string;
+    mode?: AgentMode | string;
     tool: string;
     tabId?: unknown;
     payload?: unknown;
   },
   driver: BrowserDriver,
+  sessionStore: SessionModeStore = new SessionModeStore(),
 ): Promise<RpcResponse> {
   const id = typeof req.id === 'string' ? req.id : '';
 
@@ -148,13 +261,31 @@ export async function handleToolRpc(
     );
   }
 
-  // INV-003: Fail closed — anything other than explicit 'act' mode rejects mutating tools.
-  const isActMode = req.mode === 'act';
-  if (!isActMode && isMutatingTool(req.tool)) {
+  const hasValidSessionId =
+    typeof req.sessionId === 'string' && req.sessionId.trim().length > 0;
+  const authoritativeMode: AgentMode = hasValidSessionId
+    ? sessionStore.getMode(req.sessionId as string)
+    : 'read';
+
+  // INV-003: Authoritative mode lives in background sessionStore (default 'read').
+  // A caller cannot elevate mode via req.mode, and passing req.mode === 'read'
+  // also fails closed.
+  const isActAuthorized =
+    hasValidSessionId && authoritativeMode === 'act' && req.mode !== 'read';
+
+  if (!isActAuthorized && isMutatingTool(req.tool)) {
     return fail(
       id,
       'READ_MODE_FORBIDDEN',
-      `Tool "${req.tool}" is forbidden when session mode is "${String(req.mode)}" (INV-003).`,
+      `Tool "${req.tool}" is forbidden when authoritative session mode is "${authoritativeMode}" (INV-003).`,
+    );
+  }
+
+  if (!hasValidSessionId) {
+    return fail(
+      id,
+      'INVALID_PAYLOAD',
+      'Tool RPC requires a non-empty sessionId.',
     );
   }
 
@@ -444,6 +575,9 @@ export async function handleToolRpc(
     }
     if (err instanceof DriverPermissionError) {
       return fail(id, 'PERMISSION_DENIED', message);
+    }
+    if (err instanceof TabNotActiveError) {
+      return fail(id, 'TAB_NOT_ACTIVE', message);
     }
     return fail(id, 'DRIVER_ERROR', message);
   }

@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fakeBrowser } from 'wxt/testing/fake-browser';
 import { registerBackgroundRpc } from '../entrypoints/background';
-import { handleToolRpc, RPC_CHANNEL } from '../src/background/rpc';
+import {
+  CONTROL_RPC_CHANNEL,
+  handleToolRpc,
+  RPC_CHANNEL,
+  SessionModeStore,
+} from '../src/background/rpc';
 import {
   captureAndMaskScreenshot,
   type OffscreenCanvasLike,
@@ -13,7 +18,9 @@ import {
   type RpcResponse,
 } from '../src/driver/types';
 import {
+  DriverPermissionError,
   RestrictedSurfaceError,
+  TabNotActiveError,
   ZeroCdpDriver,
 } from '../src/driver/zero-cdp-driver';
 
@@ -385,7 +392,256 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
     expect(driver.getAttachedTabs().size).toBe(0);
   });
 
-  it('enforces INV-002 and INV-003: rejects unknown tools and ALL mutating tools in read mode via fakeBrowser RPC', async () => {
+  it('captureView verifies active tab before & after captureVisibleTab and fails closed on pre-scan error', async () => {
+    const driver = new ZeroCdpDriver();
+
+    // 1. Inactive tab rejected before captureVisibleTab
+    vi.spyOn(fakeBrowser.tabs, 'get').mockImplementation((async () => ({
+      id: 10,
+      windowId: 5,
+      url: 'https://app.example.com',
+      title: 'App',
+      active: false,
+      incognito: false,
+      index: 0,
+      highlighted: false,
+      pinned: false,
+    })) as unknown as typeof fakeBrowser.tabs.get);
+
+    const captureSpy = vi.spyOn(fakeBrowser.tabs, 'captureVisibleTab');
+    await expect(driver.captureView(10)).rejects.toBeInstanceOf(
+      TabNotActiveError,
+    );
+    expect(captureSpy).not.toHaveBeenCalled();
+
+    // 2. Window active tab mismatch via tabs.query rejected
+    vi.spyOn(fakeBrowser.tabs, 'get').mockImplementation((async () => ({
+      id: 10,
+      windowId: 5,
+      url: 'https://app.example.com',
+      title: 'App',
+      active: true,
+      incognito: false,
+      index: 0,
+      highlighted: true,
+      pinned: false,
+    })) as unknown as typeof fakeBrowser.tabs.get);
+    vi.spyOn(fakeBrowser.tabs, 'query').mockImplementation((async () => [
+      {
+        id: 99,
+        windowId: 5,
+        url: 'https://other.example.com',
+        title: 'Other',
+        active: true,
+        incognito: false,
+        index: 1,
+        highlighted: true,
+        pinned: false,
+      },
+    ]) as unknown as typeof fakeBrowser.tabs.query);
+
+    await expect(driver.captureView(10)).rejects.toBeInstanceOf(
+      TabNotActiveError,
+    );
+    expect(captureSpy).not.toHaveBeenCalled();
+
+    // 3. Top-frame pre-scan failure fails closed (never returns unmasked screenshot)
+    vi.spyOn(fakeBrowser.tabs, 'query').mockImplementation((async () => [
+      {
+        id: 10,
+        windowId: 5,
+        url: 'https://app.example.com',
+        title: 'App',
+        active: true,
+        incognito: false,
+        index: 0,
+        highlighted: true,
+        pinned: false,
+      },
+    ]) as unknown as typeof fakeBrowser.tabs.query);
+    vi.spyOn(fakeBrowser.webNavigation, 'getAllFrames').mockImplementation(
+      (async () => [
+        {
+          frameId: 0,
+          parentFrameId: -1,
+          url: 'https://app.example.com',
+          errorOccurred: false,
+          processId: 1,
+          tabId: 10,
+        },
+      ]) as unknown as typeof fakeBrowser.webNavigation.getAllFrames,
+    );
+    vi.spyOn(fakeBrowser.scripting, 'executeScript').mockImplementation(
+      async (injection) => {
+        if (injection.world === 'MAIN')
+          return [{ result: { installed: true } }] as never;
+        throw new Error('Cannot access page DOM');
+      },
+    );
+
+    await expect(driver.captureView(10)).rejects.toThrow(
+      /Screenshot aborted|Cannot access page DOM/,
+    );
+    expect(captureSpy).not.toHaveBeenCalled();
+  });
+
+  it('captureView masks inaccessible cross-origin iframes and aborts on mid-capture tab switch', async () => {
+    const driver = new ZeroCdpDriver();
+    let isTabActive = true;
+
+    vi.spyOn(fakeBrowser.tabs, 'get').mockImplementation((async () => ({
+      id: 10,
+      windowId: 5,
+      url: 'https://app.example.com',
+      title: 'App',
+      active: isTabActive,
+      incognito: false,
+      index: 0,
+      highlighted: isTabActive,
+      pinned: false,
+    })) as unknown as typeof fakeBrowser.tabs.get);
+
+    vi.spyOn(fakeBrowser.tabs, 'query').mockImplementation((async () => [
+      {
+        id: isTabActive ? 10 : 99,
+        windowId: 5,
+        url: 'https://app.example.com',
+        title: 'App',
+        active: true,
+        incognito: false,
+        index: 0,
+        highlighted: true,
+        pinned: false,
+      },
+    ]) as unknown as typeof fakeBrowser.tabs.query);
+
+    vi.spyOn(fakeBrowser.webNavigation, 'getAllFrames').mockImplementation(
+      (async () => [
+        {
+          frameId: 0,
+          parentFrameId: -1,
+          url: 'https://app.example.com',
+          errorOccurred: false,
+          processId: 1,
+          tabId: 10,
+        },
+        {
+          frameId: 2,
+          parentFrameId: 0,
+          url: 'https://pay.stripe.com/card',
+          errorOccurred: false,
+          processId: 1,
+          tabId: 10,
+        },
+      ]) as unknown as typeof fakeBrowser.webNavigation.getAllFrames,
+    );
+
+    vi.spyOn(fakeBrowser.scripting, 'executeScript').mockImplementation(
+      async (injection) => {
+        if (injection.world === 'MAIN')
+          return [{ result: { installed: true } }] as never;
+        const frameId = injection.target.frameIds?.[0] ?? 0;
+        if (frameId === 2) {
+          throw new Error('Cannot access cross-origin frame');
+        }
+        return [
+          {
+            result: {
+              skipped: false,
+              frameId: 0,
+              parentFrameId: -1,
+              url: 'https://app.example.com',
+              title: 'App',
+              origin: 'https://app.example.com',
+              viewport: {
+                width: 1280,
+                height: 800,
+                scrollX: 0,
+                scrollY: 0,
+                devicePixelRatio: 1,
+              },
+              elements: [],
+              tree: { role: 'WebArea', children: [] },
+              sensitiveRects: [{ x: 10, y: 10, width: 100, height: 30 }],
+              iframeRects: [
+                {
+                  url: 'https://pay.stripe.com/card',
+                  rect: { x: 100, y: 200, width: 400, height: 300 },
+                },
+              ],
+              scrollContainers: [],
+              fileInputs: [],
+              skippedHiddenCount: 0,
+            },
+          },
+        ] as never;
+      },
+    );
+
+    // Mock OffscreenCanvas & createImageBitmap so captureView runs end-to-end
+    const fillRectCalls: Array<{ x: number; y: number; w: number; h: number }> =
+      [];
+    const prevOffscreen = globalThis.OffscreenCanvas;
+    const prevCreateBitmap = globalThis.createImageBitmap;
+    globalThis.createImageBitmap = (async () =>
+      ({
+        width: 1280,
+        height: 800,
+        close: vi.fn(),
+      }) as unknown as ImageBitmap) as unknown as typeof createImageBitmap;
+    globalThis.OffscreenCanvas = function (
+      this: unknown,
+      w: number,
+      h: number,
+    ) {
+      return {
+        width: w,
+        height: h,
+        getContext: () => ({
+          drawImage: vi.fn(),
+          fillStyle: '',
+          fillRect: (x: number, y: number, rw: number, rh: number) => {
+            fillRectCalls.push({ x, y, w: rw, h: rh });
+          },
+        }),
+        convertToBlob: async () =>
+          new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }),
+      };
+    } as unknown as typeof OffscreenCanvas;
+
+    try {
+      // Mid-capture tab switch: active before, switches during captureVisibleTab
+      vi.spyOn(fakeBrowser.tabs, 'captureVisibleTab').mockImplementation(
+        (async () => {
+          isTabActive = false;
+          return `data:image/png;base64,${btoa('pixels')}`;
+        }) as unknown as typeof fakeBrowser.tabs.captureVisibleTab,
+      );
+
+      await expect(driver.captureView(10)).rejects.toBeInstanceOf(
+        TabNotActiveError,
+      );
+      expect(fillRectCalls).toHaveLength(0);
+
+      // Normal active capture masks BOTH top-frame secret AND inaccessible cross-origin iframe rect
+      isTabActive = true;
+      vi.spyOn(fakeBrowser.tabs, 'captureVisibleTab').mockImplementation(
+        (async () =>
+          `data:image/png;base64,${btoa('pixels')}`) as unknown as typeof fakeBrowser.tabs.captureVisibleTab,
+      );
+      const shot = await driver.captureView(10);
+      expect(shot.maskedRectCount).toBe(2);
+      expect(fillRectCalls).toEqual([
+        { x: 8, y: 8, w: 104, h: 34 },
+        { x: 98, y: 198, w: 404, h: 304 },
+      ]);
+    } finally {
+      globalThis.OffscreenCanvas = prevOffscreen;
+      globalThis.createImageBitmap = prevCreateBitmap;
+    }
+  });
+
+  it('enforces INV-002, INV-003 authoritative session mode, and positive sender checks via fakeBrowser RPC', async () => {
     const stubDriver: BrowserDriver = {
       name: 'stub',
       attachTab: vi.fn(async () => {}),
@@ -425,24 +681,41 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
       readDialogEvents: vi.fn(async () => []),
     };
 
-    const unregister = registerBackgroundRpc(stubDriver);
+    const sendWithSender = (
+      msg: unknown,
+      sender: Parameters<typeof fakeBrowser.runtime.onMessage.trigger>[1],
+    ) =>
+      new Promise<RpcResponse>((resolve) => {
+        void fakeBrowser.runtime.onMessage.trigger(msg, sender, resolve);
+      });
+
+    const trustedSender = {
+      id: fakeBrowser.runtime.id,
+      url: fakeBrowser.runtime.getURL('sidepanel.html'),
+    };
+
+    const sessionStore = new SessionModeStore();
+    const unregister = registerBackgroundRpc(stubDriver, sessionStore);
     try {
-      // Every mutating tool MUST be rejected in read mode before touching driver
+      // 1. Forging mode:'act' on a session in default 'read' mode is REJECTED (INV-003)
       for (const tool of MUTATING_TOOLS) {
-        const res = (await fakeBrowser.runtime.sendMessage({
-          channel: RPC_CHANNEL,
-          id: `req-${tool}`,
-          sessionId: 'sess-1',
-          mode: 'read',
-          tool,
-          tabId: 1,
-          payload: {
-            ref: 'f0_e1',
-            text: 'x',
-            url: 'https://example.com',
-            action: 'create',
+        const res = await sendWithSender(
+          {
+            channel: RPC_CHANNEL,
+            id: `req-${tool}`,
+            sessionId: 'sess-1',
+            mode: 'act',
+            tool,
+            tabId: 1,
+            payload: {
+              ref: 'f0_e1',
+              text: 'x',
+              url: 'https://example.com',
+              action: 'create',
+            },
           },
-        })) as RpcResponse;
+          trustedSender,
+        );
 
         expect(res).toEqual({
           id: `req-${tool}`,
@@ -457,109 +730,187 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
       expect(stubDriver.navigate).not.toHaveBeenCalled();
       expect(stubDriver.manageTabs).not.toHaveBeenCalled();
 
-      // Unknown tool rejected (INV-002)
-      const unknownRes = (await fakeBrowser.runtime.sendMessage({
-        channel: RPC_CHANNEL,
-        id: 'req-unknown',
-        sessionId: 'sess-1',
-        mode: 'act',
-        tool: 'eval_arbitrary_js',
-        tabId: 1,
-        payload: {},
-      })) as RpcResponse;
+      // 2. Unknown tool rejected (INV-002)
+      const unknownRes = await sendWithSender(
+        {
+          channel: RPC_CHANNEL,
+          id: 'req-unknown',
+          sessionId: 'sess-1',
+          tool: 'eval_arbitrary_js',
+          tabId: 1,
+          payload: {},
+        },
+        trustedSender,
+      );
       expect(unknownRes.ok).toBe(false);
       if (!unknownRes.ok) {
         expect(unknownRes.error.code).toBe('UNKNOWN_TOOL');
       }
 
-      // Read-only tools succeed in read mode
-      const readRes = (await fakeBrowser.runtime.sendMessage({
-        channel: RPC_CHANNEL,
-        id: 'req-read',
-        sessionId: 'sess-1',
-        mode: 'read',
-        tool: 'read_page',
-        tabId: 1,
-        payload: {},
-      })) as RpcResponse;
+      // 3. Read-only tools succeed in default read mode
+      const readRes = await sendWithSender(
+        {
+          channel: RPC_CHANNEL,
+          id: 'req-read',
+          sessionId: 'sess-1',
+          tool: 'read_page',
+          tabId: 1,
+          payload: {},
+        },
+        trustedSender,
+      );
       expect(readRes.ok).toBe(true);
       expect(stubDriver.readPage).toHaveBeenCalledWith(1, {});
 
-      const scrollRes = (await fakeBrowser.runtime.sendMessage({
-        channel: RPC_CHANNEL,
-        id: 'req-scroll',
-        sessionId: 'sess-1',
-        mode: 'read',
-        tool: 'scroll',
-        tabId: 1,
-        payload: { direction: 'down', amount: 300 },
-      })) as RpcResponse;
+      const scrollRes = await sendWithSender(
+        {
+          channel: RPC_CHANNEL,
+          id: 'req-scroll',
+          sessionId: 'sess-1',
+          tool: 'scroll',
+          tabId: 1,
+          payload: { direction: 'down', amount: 300 },
+        },
+        trustedSender,
+      );
       expect(scrollRes.ok).toBe(true);
 
-      // Mutating tool succeeds in act mode
-      const clickRes = (await fakeBrowser.runtime.sendMessage({
-        channel: RPC_CHANNEL,
-        id: 'req-click',
-        sessionId: 'sess-1',
-        mode: 'act',
-        tool: 'click',
-        tabId: 1,
-        payload: { ref: 'f0_e1' },
-      })) as RpcResponse;
+      // 4. Transition ONLY sess-1 to 'act' via explicit control RPC
+      const setModeRes = await sendWithSender(
+        {
+          channel: CONTROL_RPC_CHANNEL,
+          id: 'ctrl-1',
+          action: 'set_session_mode',
+          sessionId: 'sess-1',
+          mode: 'act',
+        },
+        trustedSender,
+      );
+      expect(setModeRes).toEqual({
+        id: 'ctrl-1',
+        ok: true,
+        result: { sessionId: 'sess-1', mode: 'act' },
+      });
+
+      // Mutating tool now succeeds for sess-1
+      const clickRes = await sendWithSender(
+        {
+          channel: RPC_CHANNEL,
+          id: 'req-click',
+          sessionId: 'sess-1',
+          tool: 'click',
+          tabId: 1,
+          payload: { ref: 'f0_e1' },
+        },
+        trustedSender,
+      );
       expect(clickRes.ok).toBe(true);
+
+      // Separate sessionId remains locked in 'read' mode
+      const otherSessClick = await sendWithSender(
+        {
+          channel: RPC_CHANNEL,
+          id: 'req-other-sess',
+          sessionId: 'sess-other',
+          mode: 'act',
+          tool: 'click',
+          tabId: 1,
+          payload: { ref: 'f0_e1' },
+        },
+        trustedSender,
+      );
+      expect(otherSessClick.ok).toBe(false);
+      if (!otherSessClick.ok) {
+        expect(otherSessClick.error.code).toBe('READ_MODE_FORBIDDEN');
+      }
 
       // Invalid payload rejected
       const badClick = await handleToolRpc(
         {
           id: 'req-bad',
-          mode: 'act',
+          sessionId: 'sess-1',
           tool: 'click',
           tabId: 1,
           payload: { ref: 'not-a-frame-ref' },
         },
         stubDriver,
+        sessionStore,
       );
       expect(badClick.ok).toBe(false);
       if (!badClick.ok) {
         expect(badClick.error.code).toBe('INVALID_PAYLOAD');
       }
 
+      // 5. Positive sender checks: reject evil URL without tab, empty sender, tab sender, foreign extension id
+      const evilSenderRes = await sendWithSender(
+        {
+          channel: CONTROL_RPC_CHANNEL,
+          id: 'req-evil-sender',
+          action: 'set_session_mode',
+          sessionId: 'sess-other',
+          mode: 'act',
+        },
+        { url: 'https://evil.example', tab: undefined, id: undefined },
+      );
+      expect(evilSenderRes.ok).toBe(false);
+      if (!evilSenderRes.ok) {
+        expect(evilSenderRes.error.code).toBe('UNAUTHORIZED_SENDER');
+      }
+      expect(sessionStore.getMode('sess-other')).toBe('read');
+
+      // fakeBrowser.runtime.sendMessage passes empty {} sender -> rejected by positive check
+      const emptySenderRes = (await fakeBrowser.runtime.sendMessage({
+        channel: RPC_CHANNEL,
+        id: 'req-empty-sender',
+        sessionId: 'sess-1',
+        tool: 'read_page',
+        tabId: 1,
+        payload: {},
+      })) as RpcResponse;
+      expect(emptySenderRes.ok).toBe(false);
+      if (!emptySenderRes.ok) {
+        expect(emptySenderRes.error.code).toBe('UNAUTHORIZED_SENDER');
+      }
+
       // Content script sender (sender.tab != null) rejected
-      const tabSenderRes = await new Promise<RpcResponse>((resolve) => {
-        void fakeBrowser.runtime.onMessage.trigger(
-          {
-            channel: RPC_CHANNEL,
-            id: 'req-tab-sender',
-            sessionId: 'sess-1',
-            mode: 'read',
-            tool: 'read_page',
-            tabId: 1,
-            payload: {},
+      const tabSenderRes = await sendWithSender(
+        {
+          channel: RPC_CHANNEL,
+          id: 'req-tab-sender',
+          sessionId: 'sess-1',
+          tool: 'read_page',
+          tabId: 1,
+          payload: {},
+        },
+        {
+          id: fakeBrowser.runtime.id,
+          url: fakeBrowser.runtime.getURL('sidepanel.html'),
+          tab: {
+            id: 1,
+            index: 0,
+            highlighted: false,
+            active: true,
+            pinned: false,
+            incognito: false,
+            windowId: 1,
+            frozen: false,
+            selected: true,
+            discarded: false,
+            autoDiscardable: true,
+            groupId: -1,
+            lastAccessed: 0,
           },
-          {
-            tab: {
-              id: 1,
-              index: 0,
-              highlighted: false,
-              active: true,
-              pinned: false,
-              incognito: false,
-              windowId: 1,
-              frozen: false,
-              selected: true,
-              discarded: false,
-              autoDiscardable: true,
-              groupId: -1,
-              lastAccessed: 0,
-            },
-          },
-          resolve,
-        );
-      });
+        },
+      );
       expect(tabSenderRes.ok).toBe(false);
       if (!tabSenderRes.ok) {
         expect(tabSenderRes.error.code).toBe('UNAUTHORIZED_SENDER');
       }
+
+      // Error mapping check for DriverPermissionError
+      expect(new DriverPermissionError('denied').code).toBe(
+        'PERMISSION_DENIED',
+      );
     } finally {
       unregister();
     }

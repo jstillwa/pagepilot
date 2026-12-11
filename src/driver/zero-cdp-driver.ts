@@ -44,6 +44,15 @@ export class DriverPermissionError extends Error {
   }
 }
 
+export class TabNotActiveError extends Error {
+  readonly code = 'TAB_NOT_ACTIVE' as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'TabNotActiveError';
+  }
+}
+
 const ALLOWED_SCHEMES = new Set(['http:', 'https:']);
 
 const RESTRICTED_EXTENSION_STORE_HOSTS = new Set([
@@ -596,12 +605,38 @@ export class ZeroCdpDriver implements BrowserDriver {
     }
   }
 
+  private async assertTabIsActiveInWindow(
+    tabId: number,
+  ): Promise<Browser.tabs.Tab> {
+    const tab = await browser.tabs.get(tabId);
+    assertAllowedPageUrl(tab.url ?? '');
+    if (!tab.active) {
+      throw new TabNotActiveError(
+        `Tab ${tabId} is not active in window ${tab.windowId ?? -1}; refusing captureVisibleTab.`,
+      );
+    }
+    if (typeof browser.tabs.query === 'function') {
+      const activeTabs = await browser.tabs.query({
+        active: true,
+        windowId: tab.windowId,
+      });
+      if (
+        activeTabs.length > 0 &&
+        !activeTabs.some((activeTab) => activeTab.id === tabId)
+      ) {
+        throw new TabNotActiveError(
+          `Tab ${tabId} is no longer the active tab in window ${tab.windowId ?? -1}.`,
+        );
+      }
+    }
+    return tab;
+  }
+
   async captureView(
     tabId: number,
     options?: ScreenshotOptions,
   ): Promise<ScreenshotResult> {
-    const tab = await browser.tabs.get(tabId);
-    assertAllowedPageUrl(tab.url ?? '');
+    const tab = await this.assertTabIsActiveInWindow(tabId);
     if (!this.attachedTabs.has(tabId)) {
       await this.attachTab(tabId);
     }
@@ -610,31 +645,198 @@ export class ZeroCdpDriver implements BrowserDriver {
     let devicePixelRatio = options?.devicePixelRatio;
 
     if (!sensitiveRects || devicePixelRatio === undefined) {
-      try {
-        const res = await browser.scripting.executeScript({
-          target: { tabId, frameIds: [0] },
-          func: distillFrame,
-          args: [{ frameId: 0, parentFrameId: -1, maxElements: 300 }],
-        });
-        const top = res[0]?.result as DistillFrameResult | undefined;
-        if (top && !top.skipped) {
-          if (!sensitiveRects) {
-            sensitiveRects = top.sensitiveRects;
+      const { injectable, skipped } = await this.getAccessibleFrames(tab);
+
+      const settled = await Promise.allSettled(
+        injectable.map(async (frame) => {
+          const res = await browser.scripting.executeScript({
+            target: { tabId, frameIds: [frame.frameId] },
+            func: distillFrame,
+            args: [
+              {
+                frameId: frame.frameId,
+                parentFrameId: frame.parentFrameId,
+                maxElements: 300,
+              },
+            ],
+          });
+          return {
+            frame,
+            result: res[0]?.result as DistillFrameResult | undefined,
+          };
+        }),
+      );
+
+      let topSnapshot: FrameSnapshot | null = null;
+      const childSnapshots: Array<{ url: string; snapshot: FrameSnapshot }> =
+        [];
+      let hasInaccessibleChildFrame = skipped.some(
+        (s) => s.reason !== 'tracking-size',
+      );
+      const inaccessibleUrls = new Set(
+        skipped
+          .filter((s) => s.reason !== 'tracking-size' && s.url)
+          .map((s) => s.url as string),
+      );
+
+      for (let i = 0; i < settled.length; i += 1) {
+        const outcome = settled[i];
+        const frameMeta = injectable[i];
+        if (!outcome || !frameMeta) continue;
+
+        if (outcome.status === 'rejected') {
+          const msg = extractErrorMessage(outcome.reason);
+          if (frameMeta.frameId === 0) {
+            if (isPermissionErrorMessage(msg)) {
+              throw new DriverPermissionError(msg);
+            }
+            throw new Error(
+              `Screenshot aborted: top-frame sensitive pre-scan failed (${msg}).`,
+            );
           }
-          if (devicePixelRatio === undefined) {
-            devicePixelRatio = top.viewport.devicePixelRatio;
+          hasInaccessibleChildFrame = true;
+          if (frameMeta.url) inaccessibleUrls.add(frameMeta.url);
+          continue;
+        }
+
+        const payload = outcome.value.result;
+        if (!payload) {
+          if (frameMeta.frameId === 0) {
+            throw new Error(
+              'Screenshot aborted: top-frame sensitive pre-scan returned no result.',
+            );
+          }
+          hasInaccessibleChildFrame = true;
+          if (frameMeta.url) inaccessibleUrls.add(frameMeta.url);
+          continue;
+        }
+
+        if (payload.skipped) {
+          continue;
+        }
+
+        const { skipped: _skippedFlag, ...snapshot } = payload;
+        if (frameMeta.frameId === 0) {
+          topSnapshot = snapshot;
+        } else {
+          childSnapshots.push({ url: frameMeta.url, snapshot });
+        }
+      }
+
+      if (!topSnapshot) {
+        throw new Error(
+          'Screenshot aborted: top-frame sensitive pre-scan produced no snapshot.',
+        );
+      }
+
+      if (devicePixelRatio === undefined) {
+        devicePixelRatio = topSnapshot.viewport.devicePixelRatio;
+      }
+
+      if (!sensitiveRects) {
+        const collectedRects: Rect[] = [...topSnapshot.sensitiveRects];
+        const topIframes = topSnapshot.iframeRects ?? [];
+        const maskedIframeIndices = new Set<number>();
+
+        for (const child of childSnapshots) {
+          if (child.snapshot.sensitiveRects.length === 0) continue;
+          const matchingIndices: number[] = [];
+          for (let idx = 0; idx < topIframes.length; idx += 1) {
+            if (topIframes[idx]?.url === child.url) {
+              matchingIndices.push(idx);
+            }
+          }
+
+          if (matchingIndices.length === 1) {
+            const iframeRect = topIframes[matchingIndices[0] as number]?.rect;
+            if (iframeRect) {
+              for (const r of child.snapshot.sensitiveRects) {
+                const absX = Math.max(iframeRect.x, iframeRect.x + r.x);
+                const absY = Math.max(iframeRect.y, iframeRect.y + r.y);
+                const maxW = Math.max(
+                  0,
+                  iframeRect.x + iframeRect.width - absX,
+                );
+                const maxH = Math.max(
+                  0,
+                  iframeRect.y + iframeRect.height - absY,
+                );
+                const w = Math.min(r.width, maxW);
+                const h = Math.min(r.height, maxH);
+                if (w > 0 && h > 0) {
+                  collectedRects.push({
+                    x: absX,
+                    y: absY,
+                    width: w,
+                    height: h,
+                  });
+                }
+              }
+              continue;
+            }
+          }
+
+          // Ambiguous or nested child iframe with sensitive fields: mask all
+          // top-level iframe bounding boxes conservatively, or fail closed if none exist.
+          if (topIframes.length === 0) {
+            throw new Error(
+              'Screenshot aborted: sensitive child frame could not be localized for masking.',
+            );
+          }
+          for (let idx = 0; idx < topIframes.length; idx += 1) {
+            const entry = topIframes[idx];
+            if (entry && !maskedIframeIndices.has(idx)) {
+              collectedRects.push(entry.rect);
+              maskedIframeIndices.add(idx);
+            }
           }
         }
-      } catch {
-        // Proceed with capture if pre-scan is unavailable.
+
+        if (hasInaccessibleChildFrame) {
+          if (topIframes.length === 0) {
+            throw new Error(
+              'Screenshot aborted: inaccessible child frame could not be localized for masking.',
+            );
+          }
+          let maskedAnySpecific = false;
+          for (let idx = 0; idx < topIframes.length; idx += 1) {
+            const entry = topIframes[idx];
+            if (entry && inaccessibleUrls.has(entry.url)) {
+              if (!maskedIframeIndices.has(idx)) {
+                collectedRects.push(entry.rect);
+                maskedIframeIndices.add(idx);
+              }
+              maskedAnySpecific = true;
+            }
+          }
+          if (!maskedAnySpecific) {
+            for (let idx = 0; idx < topIframes.length; idx += 1) {
+              const entry = topIframes[idx];
+              if (entry && !maskedIframeIndices.has(idx)) {
+                collectedRects.push(entry.rect);
+                maskedIframeIndices.add(idx);
+              }
+            }
+          }
+        }
+
+        sensitiveRects = collectedRects;
       }
     }
 
-    return captureAndMaskScreenshot(tabId, {
-      ...options,
-      sensitiveRects: sensitiveRects ?? [],
-      devicePixelRatio: devicePixelRatio ?? 1,
-    });
+    return captureAndMaskScreenshot(
+      tabId,
+      {
+        ...options,
+        sensitiveRects: sensitiveRects ?? [],
+        devicePixelRatio: devicePixelRatio ?? 1,
+      },
+      {
+        afterCapture: async () => {
+          await this.assertTabIsActiveInWindow(tabId);
+        },
+      },
+    );
   }
 }
 

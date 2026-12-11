@@ -75,12 +75,25 @@ export function actuateInFrame(command: ActuatorCommand): ActionReceipt {
       if (SENSITIVE_NAME_RE.test(descriptors)) return true;
       if (ta.value && isLuhnValid(ta.value)) return true;
     }
+    const ce = el.getAttribute('contenteditable');
+    if (ce === '' || ce === 'true' || (el as HTMLElement).isContentEditable) {
+      const descriptors = [
+        el.getAttribute('name') || '',
+        el.id,
+        el.getAttribute('aria-label') || '',
+      ].join(' ');
+      if (SENSITIVE_NAME_RE.test(descriptors)) return true;
+      if (el.textContent && isLuhnValid(el.textContent)) return true;
+    }
     return false;
   };
 
   const readElementName = (el: Element): string => {
     const aria = el.getAttribute('aria-label');
     if (aria?.trim()) return aria.trim().slice(0, 160);
+    if (isSensitiveEl(el)) {
+      return (el.getAttribute('placeholder') || '').slice(0, 160);
+    }
     const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
     if (text) return text.slice(0, 160);
     if (el.tagName.toLowerCase() === 'input') {
@@ -117,7 +130,9 @@ export function actuateInFrame(command: ActuatorCommand): ActionReceipt {
       el.getAttribute('contenteditable') === 'true' ||
       el.getAttribute('contenteditable') === ''
     ) {
-      return (el.textContent || '').slice(0, 500);
+      const rawText = el.textContent || '';
+      if (isSensitiveEl(el)) return rawText ? '[REDACTED]' : '';
+      return rawText.slice(0, 500);
     }
     return undefined;
   };
@@ -505,7 +520,9 @@ export function actuateInFrame(command: ActuatorCommand): ActionReceipt {
           ref,
           action,
           readbackValue: diff.afterValue,
-          readbackText: diff.afterName || undefined,
+          readbackText: isSensitiveEl(targetEl)
+            ? undefined
+            : diff.afterName || undefined,
           outlineDiff: diff,
         };
       }
@@ -600,7 +617,9 @@ export function actuateInFrame(command: ActuatorCommand): ActionReceipt {
             ref,
             action,
             readbackText: isSensitiveEl(targetEl)
-              ? '[REDACTED]'
+              ? actualText
+                ? '[REDACTED]'
+                : ''
               : actualText.slice(0, 500),
             outlineDiff: diff,
           };

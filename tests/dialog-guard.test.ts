@@ -37,21 +37,26 @@ describe('world:MAIN dialog guard (src/injected/dialog-guard.ts)', () => {
     const second = installDialogGuard();
     expect(second).toEqual({ installed: true, alreadyInstalled: true });
 
-    host.alert('Session expiring soon');
+    host.alert('Session expiring for https://x.test/?token=rawsecret123');
     const confirmResult = host.confirm('Delete entire workspace?');
-    const promptResult = host.prompt('Type YES to confirm', 'NO');
+    const promptResult = host.prompt(
+      'Type YES to confirm',
+      'synthetic-secret-123',
+    );
+    const promptNoDefault = host.prompt('Enter display name');
 
     expect(confirmResult).toBe(false);
     expect(promptResult).toBeNull();
+    expect(promptNoDefault).toBeNull();
     expect(origAlert).not.toHaveBeenCalled();
     expect(origConfirm).not.toHaveBeenCalled();
     expect(origPrompt).not.toHaveBeenCalled();
 
     const events = readAndClearDialogEvents();
-    expect(events).toHaveLength(3);
+    expect(events).toHaveLength(4);
     expect(events[0]).toMatchObject({
       kind: 'alert',
-      message: 'Session expiring soon',
+      message: 'Session expiring for https://x.test/?token=[REDACTED]',
       returnValue: false,
     });
     expect(events[1]).toMatchObject({
@@ -62,9 +67,17 @@ describe('world:MAIN dialog guard (src/injected/dialog-guard.ts)', () => {
     expect(events[2]).toMatchObject({
       kind: 'prompt',
       message: 'Type YES to confirm',
-      defaultValue: 'NO',
+      defaultValue: '[REDACTED]',
       returnValue: null,
     });
+    expect(events[3]).toMatchObject({
+      kind: 'prompt',
+      message: 'Enter display name',
+      returnValue: null,
+    });
+    expect('defaultValue' in (events[3] ?? {})).toBe(false);
+    expect(JSON.stringify(events)).not.toContain('synthetic-secret-123');
+    expect(JSON.stringify(events)).not.toContain('rawsecret123');
 
     // Drained after read
     expect(readAndClearDialogEvents()).toEqual([]);

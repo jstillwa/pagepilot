@@ -130,22 +130,40 @@ describe('Resilient DOM actuator (src/injected/actuator.ts)', () => {
     });
   });
 
-  it('redacts sensitive input readback values in receipts', () => {
-    document.body.innerHTML = `<input id="pwd" type="password" aria-label="Password" />`;
+  it('redacts sensitive input readback values and outline names on unlabeled password and sensitive textarea targets (INV-007)', () => {
+    document.body.innerHTML = `
+      <input id="pwd" type="password" />
+      <textarea id="ta" name="api_key">initial-secret-xyz</textarea>
+    `;
     const snap = distillFrame({ frameId: 0 });
     expect(snap.skipped).toBe(false);
     if (snap.skipped) return;
-    const ref = snap.elements[0]?.ref as string;
+    const pwdRef = snap.elements.find((e) => e.tag === 'input')?.ref as string;
+    const taRef = snap.elements.find((e) => e.tag === 'textarea')
+      ?.ref as string;
 
-    const receipt = actuateInFrame({
+    const pwdReceipt = actuateInFrame({
       kind: 'type_text',
-      ref,
+      ref: pwdRef,
       text: 'super-secret-password',
     });
-    expect(receipt.postcondition).toBe('met');
-    expect(receipt.readbackValue).toBe('[REDACTED]');
-    expect(receipt.outlineDiff?.afterValue).toBe('[REDACTED]');
-    expect(JSON.stringify(receipt)).not.toContain('super-secret-password');
+    expect(pwdReceipt.postcondition).toBe('met');
+    expect(pwdReceipt.readbackValue).toBe('[REDACTED]');
+    expect(pwdReceipt.readbackText).toBeUndefined();
+    expect(pwdReceipt.outlineDiff?.beforeName).toBe('');
+    expect(pwdReceipt.outlineDiff?.afterName).toBe('');
+    expect(pwdReceipt.outlineDiff?.afterValue).toBe('[REDACTED]');
+    expect(JSON.stringify(pwdReceipt)).not.toContain('super-secret-password');
+
+    const taReceipt = actuateInFrame({
+      kind: 'type_text',
+      ref: taRef,
+      text: 'updated-api-key-secret',
+    });
+    expect(taReceipt.postcondition).toBe('met');
+    expect(taReceipt.readbackValue).toBe('[REDACTED]');
+    expect(JSON.stringify(taReceipt)).not.toContain('initial-secret-xyz');
+    expect(JSON.stringify(taReceipt)).not.toContain('updated-api-key-secret');
   });
 
   it('actuates contenteditable rich-text editors with beforeinput + input + readback', () => {
