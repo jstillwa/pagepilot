@@ -8,41 +8,39 @@ import {
   type LlmRequest,
   type LlmResponse,
   type LlmStreamEvent,
+  type LlmWireProtocol,
 } from './types';
 
-export { streamAnthropic } from './adapters/anthropic';
-export { streamGemini } from './adapters/gemini';
-export { streamMock } from './adapters/mock';
-export { streamOpenAiChat } from './adapters/openai-chat';
-export { streamOpenAiResponses } from './adapters/openai-responses';
-export * from './types';
+type WireAdapter = (
+  request: LlmRequest,
+) => AsyncGenerator<LlmStreamEvent, LlmResponse, void>;
+
+const ADAPTERS: Readonly<Record<LlmWireProtocol, WireAdapter>> = {
+  'openai-chat': streamOpenAiChat,
+  'openai-responses': streamOpenAiResponses,
+  anthropic: streamAnthropic,
+  gemini: streamGemini,
+  mock: streamMock,
+};
 
 export function streamLlm(
   request: LlmRequest,
 ): AsyncGenerator<LlmStreamEvent, LlmResponse, void> {
-  switch (request.target.wire) {
-    case 'openai-chat':
-      return streamOpenAiChat(request);
-    case 'openai-responses':
-      return streamOpenAiResponses(request);
-    case 'anthropic':
-      return streamAnthropic(request);
-    case 'gemini':
-      return streamGemini(request);
-    case 'mock':
-      return streamMock(request);
-    default: {
-      const unknownWire: string = String(request.target.wire);
-      throw new LlmError(
-        'INVALID_CONFIG',
-        `Unsupported LLM wire protocol: ${unknownWire}`,
-        {
-          retryable: false,
-          provider: request.target.providerId ?? unknownWire,
-        },
-      );
-    }
+  const adapter = Object.hasOwn(ADAPTERS, request.target.wire)
+    ? ADAPTERS[request.target.wire]
+    : undefined;
+  if (!adapter) {
+    const unknownWire = String(request.target.wire);
+    throw new LlmError(
+      'INVALID_CONFIG',
+      `Unsupported LLM wire protocol: ${unknownWire}`,
+      {
+        retryable: false,
+        provider: request.target.providerId ?? unknownWire,
+      },
+    );
   }
+  return adapter(request);
 }
 
 export async function completeLlm(request: LlmRequest): Promise<LlmResponse> {

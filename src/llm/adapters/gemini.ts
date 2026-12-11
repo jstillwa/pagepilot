@@ -1,20 +1,17 @@
+import { stripDataUrlPrefix } from '../../shared/base64';
+import { isPlainObject, safeParseJsonObject } from '../../shared/guards';
 import {
-  collectTargetSecrets,
-  createOutputBudget,
-  getErrorMessage,
-  LlmError,
-  type LlmFinishReason,
-  type LlmMessage,
-  type LlmRequest,
-  type LlmResponse,
-  type LlmStreamEvent,
-  type LlmToolCall,
-  type LlmUsage,
-  openSseEventStream,
-  redactSecrets,
-  safeParseJsonObject,
-  stripDataUrlPrefix,
-  validateProviderUrl,
+  extractSystemPrompt,
+  hasHeader,
+  runSseTurn,
+  throwProviderError,
+} from '../sse-adapter';
+import type {
+  LlmFinishReason,
+  LlmMessage,
+  LlmRequest,
+  LlmResponse,
+  LlmStreamEvent,
 } from '../types';
 
 interface GeminiPart {
@@ -34,9 +31,7 @@ interface GeminiStreamChunk {
     status?: string;
   };
   candidates?: Array<{
-    content?: {
-      parts?: GeminiPart[];
-    };
+    content?: { parts?: GeminiPart[] };
     finishReason?: string;
   }>;
   usageMetadata?: {
@@ -48,30 +43,14 @@ interface GeminiStreamChunk {
   };
 }
 
-function resolveGeminiEndpointUrl(
-  baseUrl: string,
-  model: string,
-  apiKey?: string,
-): string {
-  const validated = validateProviderUrl(baseUrl, apiKey);
-  const cleanModel = model.trim().replace(/^models\//, '');
-  const encodedModel = encodeURIComponent(cleanModel);
-  const normalizedPath = validated.pathname.replace(/\/+$/, '');
+interface GeminiContentItem {
+  role: 'user' | 'model';
+  parts: Array<Record<string, unknown>>;
+}
 
-  if (!normalizedPath.endsWith(':streamGenerateContent')) {
-    if (normalizedPath.endsWith('/models')) {
-      validated.pathname = `${normalizedPath}/${encodedModel}:streamGenerateContent`;
-    } else if (normalizedPath.endsWith(`/models/${encodedModel}`)) {
-      validated.pathname = `${normalizedPath}:streamGenerateContent`;
-    } else {
-      validated.pathname = `${normalizedPath}/models/${encodedModel}:streamGenerateContent`;
-    }
-  }
-
-  // Never put ?key= in the URL; API key is always sent via x-goog-api-key header.
-  validated.searchParams.delete('key');
-  validated.searchParams.set('alt', 'sse');
-  return validated.href;
+interface GeminiState {
+  rawFinishReason?: string;
+  toolCallCount: number;
 }
 
 function buildFunctionResponseObject(
@@ -82,10 +61,8 @@ function buildFunctionResponseObject(
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
       const parsed: unknown = JSON.parse(trimmed);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return isError
-          ? { ...(parsed as Record<string, unknown>), isError: true }
-          : (parsed as Record<string, unknown>);
+      if (isPlainObject(parsed)) {
+        return isError ? { ...parsed, isError: true } : parsed;
       }
     } catch {
       // Fall through to string wrapper
@@ -94,18 +71,8 @@ function buildFunctionResponseObject(
   return isError ? { error: content } : { result: content };
 }
 
-interface GeminiContentItem {
-  role: 'user' | 'model';
-  parts: Array<Record<string, unknown>>;
-}
-
-function mapGeminiMessages(messages: LlmMessage[]): {
-  systemInstruction?: { parts: Array<{ text: string }> };
-  contents: GeminiContentItem[];
-} {
-  const systemParts: string[] = [];
+function mapGeminiMessages(messages: LlmMessage[]): GeminiContentItem[] {
   const contents: GeminiContentItem[] = [];
-
   const pushParts = (
     role: 'user' | 'model',
     parts: Array<Record<string, unknown>>,
@@ -122,35 +89,27 @@ function mapGeminiMessages(messages: LlmMessage[]): {
   for (const msg of messages) {
     switch (msg.role) {
       case 'system':
-        if (msg.content.trim().length > 0) {
-          systemParts.push(msg.content);
-        }
         break;
       case 'user':
-        if (typeof msg.content === 'string') {
-          pushParts('user', [{ text: msg.content }]);
-        } else {
-          pushParts(
-            'user',
-            msg.content.map((part) => {
-              if (part.type === 'text') {
-                return { text: part.text };
-              }
-              return {
-                inlineData: {
-                  mimeType: part.mediaType,
-                  data: stripDataUrlPrefix(part.data),
-                },
-              };
-            }),
-          );
-        }
+        pushParts(
+          'user',
+          typeof msg.content === 'string'
+            ? [{ text: msg.content }]
+            : msg.content.map((part) =>
+                part.type === 'text'
+                  ? { text: part.text }
+                  : {
+                      inlineData: {
+                        mimeType: part.mediaType,
+                        data: stripDataUrlPrefix(part.data),
+                      },
+                    },
+              ),
+        );
         break;
       case 'assistant': {
         const parts: Array<Record<string, unknown>> = [];
-        if (msg.content.length > 0) {
-          parts.push({ text: msg.content });
-        }
+        if (msg.content.length > 0) parts.push({ text: msg.content });
         if (msg.toolCalls) {
           for (const tc of msg.toolCalls) {
             parts.push({
@@ -177,12 +136,7 @@ function mapGeminiMessages(messages: LlmMessage[]): {
     }
   }
 
-  return {
-    ...(systemParts.length > 0
-      ? { systemInstruction: { parts: [{ text: systemParts.join('\n\n') }] } }
-      : {}),
-    contents,
-  };
+  return contents;
 }
 
 function mapGeminiFinishReason(
@@ -190,8 +144,6 @@ function mapGeminiFinishReason(
   hasToolCalls: boolean,
 ): LlmFinishReason {
   switch (raw) {
-    case 'STOP':
-      return hasToolCalls ? 'tool_calls' : 'stop';
     case 'MAX_TOKENS':
       return 'length';
     case 'SAFETY':
@@ -201,42 +153,29 @@ function mapGeminiFinishReason(
     case 'SPII':
       return 'content_filter';
     default:
-      return 'unknown';
+      return hasToolCalls ? 'tool_calls' : 'stop';
   }
 }
 
-export async function* streamGemini(
+export function streamGemini(
   request: LlmRequest,
 ): AsyncGenerator<LlmStreamEvent, LlmResponse, void> {
-  const { target, messages, tools, temperature, maxTokens, signal } = request;
-  const provider = target.providerId ?? target.wire;
-  const secrets = collectTargetSecrets(target);
-  const budget = createOutputBudget(request.maxOutputBytes, provider);
-  const endpointUrl = resolveGeminiEndpointUrl(
-    target.baseUrl,
-    target.model,
-    target.apiKey,
-  );
-
+  const { target, messages, tools, temperature, maxTokens } = request;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
     ...target.headers,
   };
-  if (
-    target.apiKey &&
-    !headers['x-goog-api-key'] &&
-    !headers['X-Goog-Api-Key']
-  ) {
+  if (target.apiKey && !hasHeader(headers, 'x-goog-api-key')) {
     headers['x-goog-api-key'] = target.apiKey;
   }
 
-  const { systemInstruction, contents } = mapGeminiMessages(messages);
+  const systemPrompt = extractSystemPrompt(messages);
   const body: Record<string, unknown> = {
-    contents,
+    contents: mapGeminiMessages(messages),
   };
-  if (systemInstruction) {
-    body.systemInstruction = systemInstruction;
+  if (systemPrompt) {
+    body.systemInstruction = { parts: [{ text: systemPrompt }] };
   }
   if (tools && tools.length > 0) {
     body.tools = [
@@ -256,130 +195,87 @@ export async function* streamGemini(
     };
   }
 
-  let text = '';
-  let reasoning = '';
-  let rawFinishReason: string | undefined;
-  let usage: LlmUsage | undefined;
-  const toolCalls: LlmToolCall[] = [];
-
-  for await (const sseEvent of openSseEventStream({
-    url: endpointUrl,
+  return runSseTurn<GeminiStreamChunk, GeminiState>({
+    request,
+    wireLabel: 'Gemini',
+    configureUrl(url, tgt) {
+      const cleanModel = tgt.model.trim().replace(/^models\//, '');
+      const encodedModel = encodeURIComponent(cleanModel);
+      const normalizedPath = url.pathname.replace(/\/+$/, '');
+      if (!normalizedPath.endsWith(':streamGenerateContent')) {
+        if (normalizedPath.endsWith('/models')) {
+          url.pathname = `${normalizedPath}/${encodedModel}:streamGenerateContent`;
+        } else if (normalizedPath.endsWith(`/models/${encodedModel}`)) {
+          url.pathname = `${normalizedPath}:streamGenerateContent`;
+        } else {
+          url.pathname = `${normalizedPath}/models/${encodedModel}:streamGenerateContent`;
+        }
+      }
+      url.searchParams.set('alt', 'sse');
+    },
     headers,
     body,
-    target,
-    signal,
-  })) {
-    const rawData = sseEvent.data.trim();
-    if (!rawData) continue;
-    if (rawData === '[DONE]') break;
-
-    let chunk: GeminiStreamChunk;
-    try {
-      chunk = JSON.parse(rawData) as GeminiStreamChunk;
-    } catch (err) {
-      const msg = redactSecrets(getErrorMessage(err), secrets);
-      throw new LlmError(
-        'STREAM_PARSE_ERROR',
-        `Invalid Gemini SSE JSON chunk: ${msg}`,
-        { retryable: false, provider },
-      );
-    }
-
-    if (chunk.error) {
-      const errStatus = chunk.error.status ?? '';
-      const rawErrMsg = chunk.error.message ?? 'Gemini stream error';
-      const retryable =
-        errStatus === 'RESOURCE_EXHAUSTED' ||
-        errStatus === 'UNAVAILABLE' ||
-        errStatus === 'INTERNAL';
-      throw new LlmError('PROVIDER_ERROR', redactSecrets(rawErrMsg, secrets), {
-        retryable,
-        provider,
-      });
-    }
-
-    if (chunk.usageMetadata) {
-      const u = chunk.usageMetadata;
-      const inputTokens = u.promptTokenCount ?? 0;
-      const outputTokens = u.candidatesTokenCount ?? 0;
-      usage = {
-        inputTokens,
-        outputTokens,
-        totalTokens: u.totalTokenCount ?? inputTokens + outputTokens,
-        ...(u.thoughtsTokenCount !== undefined
-          ? { reasoningTokens: u.thoughtsTokenCount }
-          : {}),
-        ...(u.cachedContentTokenCount !== undefined
-          ? { cachedInputTokens: u.cachedContentTokenCount }
-          : {}),
-      };
-      yield { type: 'usage', usage };
-    }
-
-    const candidate = chunk.candidates?.[0];
-    if (!candidate) continue;
-
-    if (candidate.finishReason) {
-      rawFinishReason = candidate.finishReason;
-    }
-
-    const parts = candidate.content?.parts ?? [];
-    for (const part of parts) {
-      if (
-        part.thought === true &&
-        typeof part.text === 'string' &&
-        part.text.length > 0
-      ) {
-        budget.consume(part.text);
-        reasoning += part.text;
-        yield { type: 'reasoning_delta', text: part.text };
-      } else if (typeof part.text === 'string' && part.text.length > 0) {
-        budget.consume(part.text);
-        text += part.text;
-        yield { type: 'text_delta', text: part.text };
-      } else if (part.functionCall) {
-        const idx = toolCalls.length;
-        const id = part.functionCall.id ?? `gemini_call_${idx}`;
-        const name = part.functionCall.name ?? '';
-        const argumentsJson = JSON.stringify(part.functionCall.args ?? {});
-        budget.consume(argumentsJson);
-        const toolCall: LlmToolCall = { id, name, argumentsJson };
-        toolCalls.push(toolCall);
-
-        yield { type: 'tool_call_start', index: idx, id, name };
-        yield {
-          type: 'tool_call_delta',
-          index: idx,
-          id,
-          argumentsDelta: argumentsJson,
-        };
-        yield { type: 'tool_call_done', index: idx, toolCall };
+    createState: () => ({ toolCallCount: 0 }),
+    *onEvent(chunk, _sseEvent, state, acc, ctx) {
+      if (chunk.error) {
+        const errStatus = chunk.error.status ?? '';
+        const retryable =
+          errStatus === 'RESOURCE_EXHAUSTED' ||
+          errStatus === 'UNAVAILABLE' ||
+          errStatus === 'INTERNAL';
+        throwProviderError(
+          chunk.error.message ?? 'Gemini stream error',
+          retryable,
+          ctx.provider,
+          ctx.secrets,
+        );
       }
-    }
-  }
 
-  let finishReason = mapGeminiFinishReason(
-    rawFinishReason,
-    toolCalls.length > 0,
-  );
-  if (finishReason === 'unknown') {
-    finishReason = toolCalls.length > 0 ? 'tool_calls' : 'stop';
-  }
+      if (chunk.usageMetadata) {
+        const u = chunk.usageMetadata;
+        const inputTokens = u.promptTokenCount ?? 0;
+        const outputTokens = u.candidatesTokenCount ?? 0;
+        yield acc.setUsage({
+          inputTokens,
+          outputTokens,
+          totalTokens: u.totalTokenCount ?? inputTokens + outputTokens,
+          ...(u.thoughtsTokenCount !== undefined
+            ? { reasoningTokens: u.thoughtsTokenCount }
+            : {}),
+          ...(u.cachedContentTokenCount !== undefined
+            ? { cachedInputTokens: u.cachedContentTokenCount }
+            : {}),
+        });
+      }
 
-  const response: LlmResponse = {
-    text,
-    reasoning,
-    toolCalls,
-    finishReason,
-    ...(usage ? { usage } : {}),
-  };
+      const candidate = chunk.candidates?.[0];
+      if (!candidate) return undefined;
+      if (candidate.finishReason) {
+        state.rawFinishReason = candidate.finishReason;
+      }
 
-  yield {
-    type: 'done',
-    finishReason,
-    ...(usage ? { usage } : {}),
-    response,
-  };
-
-  return response;
+      for (const part of candidate.content?.parts ?? []) {
+        if (typeof part.text === 'string' && part.text.length > 0) {
+          const ev =
+            part.thought === true
+              ? acc.pushReasoning(part.text)
+              : acc.pushText(part.text);
+          if (ev) yield ev;
+        } else if (part.functionCall) {
+          const idx = state.toolCallCount++;
+          const id = part.functionCall.id ?? `gemini_call_${idx}`;
+          const name = part.functionCall.name ?? '';
+          const argsJson = JSON.stringify(part.functionCall.args ?? {});
+          yield* acc.emitCompleteToolCall(id, name, argsJson);
+        }
+      }
+      return undefined;
+    },
+    onFinish(state, acc) {
+      acc.setFinishReason(
+        mapGeminiFinishReason(state.rawFinishReason, state.toolCallCount > 0),
+      );
+      return undefined;
+    },
+  });
 }

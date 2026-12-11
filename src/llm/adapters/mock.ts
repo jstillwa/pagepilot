@@ -1,57 +1,28 @@
+import { createTurnAccumulator } from '../sse-adapter';
+import { createAbortedError, throwIfAborted } from '../sse-transport';
 import {
   LlmError,
-  type LlmFinishReason,
   type LlmRequest,
   type LlmResponse,
   type LlmStreamEvent,
-  type LlmToolCall,
-  type LlmUsage,
   type MockTurnScript,
 } from '../types';
-
-function throwIfAborted(
-  signal: AbortSignal | undefined,
-  provider: string,
-): void {
-  if (signal?.aborted) {
-    throw new LlmError('ABORTED', 'Request aborted', {
-      retryable: false,
-      provider,
-    });
-  }
-}
 
 async function waitAbortable(
   ms: number,
   signal: AbortSignal | undefined,
   provider: string,
 ): Promise<void> {
-  if (ms <= 0) {
-    throwIfAborted(signal, provider);
-    return;
-  }
+  throwIfAborted(signal, provider);
+  if (ms <= 0) return;
   await new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(
-        new LlmError('ABORTED', 'Request aborted', {
-          retryable: false,
-          provider,
-        }),
-      );
-      return;
-    }
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
-      reject(
-        new LlmError('ABORTED', 'Request aborted', {
-          retryable: false,
-          provider,
-        }),
-      );
+      reject(createAbortedError(provider));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
@@ -83,13 +54,7 @@ function buildDefaultDemoTurn(request: LlmRequest): MockTurnScript {
   if (!hasAssistantTurn && hasReadPage) {
     return {
       reasoning: 'Inspecting the active page via read_page first.',
-      toolCalls: [
-        {
-          id: 'mock_call_0',
-          name: 'read_page',
-          arguments: {},
-        },
-      ],
+      toolCalls: [{ id: 'mock_call_0', name: 'read_page', arguments: {} }],
       finishReason: 'tool_calls',
       usage: { inputTokens: 32, outputTokens: 14, totalTokens: 46 },
     };
@@ -137,30 +102,23 @@ export async function* streamMock(
     });
   }
 
-  let reasoning = '';
+  const acc = createTurnAccumulator(request.maxOutputBytes, provider);
+
   const reasoningChunks =
-    turn.reasoningChunks ??
-    (turn.reasoning ? splitTextIntoChunks(turn.reasoning) : []);
+    turn.reasoningChunks ?? splitTextIntoChunks(turn.reasoning ?? '');
   for (const chunk of reasoningChunks) {
     await waitAbortable(delayMs, request.signal, provider);
-    if (chunk.length > 0) {
-      reasoning += chunk;
-      yield { type: 'reasoning_delta', text: chunk };
-    }
+    const ev = acc.pushReasoning(chunk);
+    if (ev) yield ev;
   }
 
-  let text = '';
-  const textChunks =
-    turn.textChunks ?? (turn.text ? splitTextIntoChunks(turn.text) : []);
+  const textChunks = turn.textChunks ?? splitTextIntoChunks(turn.text ?? '');
   for (const chunk of textChunks) {
     await waitAbortable(delayMs, request.signal, provider);
-    if (chunk.length > 0) {
-      text += chunk;
-      yield { type: 'text_delta', text: chunk };
-    }
+    const ev = acc.pushText(chunk);
+    if (ev) yield ev;
   }
 
-  const toolCalls: LlmToolCall[] = [];
   const scriptedToolCalls = turn.toolCalls ?? [];
   for (let i = 0; i < scriptedToolCalls.length; i++) {
     const tc = scriptedToolCalls[i];
@@ -182,6 +140,7 @@ export async function* streamMock(
     for (const argChunk of argChunks) {
       await waitAbortable(delayMs, request.signal, provider);
       if (argChunk.length > 0) {
+        acc.consumeToolArgs(argChunk);
         accumulatedArgs += argChunk;
         yield {
           type: 'tool_call_delta',
@@ -192,37 +151,17 @@ export async function* streamMock(
       }
     }
 
-    const toolCall: LlmToolCall = {
-      id,
-      name: tc.name,
-      argumentsJson: accumulatedArgs.trim() === '' ? '{}' : accumulatedArgs,
-    };
-    toolCalls.push(toolCall);
-    yield { type: 'tool_call_done', index: i, toolCall };
+    yield acc.recordToolCallDone(i, id, tc.name, accumulatedArgs);
   }
 
-  const usage: LlmUsage | undefined = turn.usage;
-  if (usage) {
-    yield { type: 'usage', usage };
+  if (turn.usage) {
+    yield acc.setUsage(turn.usage);
+  }
+  if (turn.finishReason) {
+    acc.setFinishReason(turn.finishReason);
   }
 
-  const finishReason: LlmFinishReason =
-    turn.finishReason ?? (toolCalls.length > 0 ? 'tool_calls' : 'stop');
-
-  const response: LlmResponse = {
-    text,
-    reasoning,
-    toolCalls,
-    finishReason,
-    ...(usage ? { usage } : {}),
-  };
-
-  yield {
-    type: 'done',
-    finishReason,
-    ...(usage ? { usage } : {}),
-    response,
-  };
-
+  const { event, response } = acc.finalize();
+  yield event;
   return response;
 }

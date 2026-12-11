@@ -1,19 +1,16 @@
 import {
-  collectTargetSecrets,
-  createOutputBudget,
-  getErrorMessage,
-  LlmError,
-  type LlmFinishReason,
-  type LlmMessage,
-  type LlmRequest,
-  type LlmResponse,
-  type LlmStreamEvent,
-  type LlmToolCall,
-  type LlmUsage,
-  openSseEventStream,
-  redactSecrets,
+  extractSystemPrompt,
+  hasHeader,
+  runSseTurn,
+  type TurnAccumulator,
+  throwProviderError,
   toDataUrl,
-  validateProviderUrl,
+} from '../sse-adapter';
+import type {
+  LlmMessage,
+  LlmRequest,
+  LlmResponse,
+  LlmStreamEvent,
 } from '../types';
 
 interface ResponsesEventPayload {
@@ -42,65 +39,101 @@ interface ResponsesEventPayload {
       output_tokens_details?: { reasoning_tokens?: number };
     };
   };
-  error?: {
-    message?: string;
-    code?: string;
-    type?: string;
-  };
+  error?: { message?: string; code?: string; type?: string };
   message?: string;
 }
 
 interface TrackedToolCall {
   index: number;
-  itemId?: string;
   id: string;
   name: string;
   args: string;
-  started: boolean;
   done: boolean;
 }
 
-function resolveResponsesEndpointUrl(baseUrl: string, apiKey?: string): string {
-  const validated = validateProviderUrl(baseUrl, apiKey);
-  const normalizedPath = validated.pathname.replace(/\/+$/, '');
-  if (!normalizedPath.endsWith('/responses')) {
-    validated.pathname = `${normalizedPath}/responses`;
-  }
-  return validated.href;
+interface ResponsesState {
+  entries: TrackedToolCall[];
+  byItemId: Map<string, TrackedToolCall>;
+  byOutputIndex: Map<number, TrackedToolCall>;
 }
 
-function mapResponsesInput(messages: LlmMessage[]): {
-  instructions?: string;
-  input: Array<Record<string, unknown>>;
-} {
-  const systemParts: string[] = [];
+function findEntry(
+  state: ResponsesState,
+  itemId?: string,
+  outputIndex?: number,
+): TrackedToolCall | undefined {
+  return (
+    (itemId ? state.byItemId.get(itemId) : undefined) ??
+    (outputIndex !== undefined
+      ? state.byOutputIndex.get(outputIndex)
+      : undefined)
+  );
+}
+
+function* startToolCall(
+  state: ResponsesState,
+  outputIndex: number,
+  itemId: string | undefined,
+  id: string,
+  name: string,
+): Generator<LlmStreamEvent, TrackedToolCall, void> {
+  const entry: TrackedToolCall = {
+    index: state.entries.length,
+    id,
+    name,
+    args: '',
+    done: false,
+  };
+  state.entries.push(entry);
+  if (itemId) state.byItemId.set(itemId, entry);
+  state.byOutputIndex.set(outputIndex, entry);
+  yield { type: 'tool_call_start', index: entry.index, id, name };
+  return entry;
+}
+
+function* pushToolArgs(
+  entry: TrackedToolCall,
+  chunk: unknown,
+  acc: TurnAccumulator,
+  onlyIfEmpty = false,
+): Generator<LlmStreamEvent, void, void> {
+  if (typeof chunk !== 'string' || chunk.length === 0) return;
+  if (onlyIfEmpty && entry.args.length > 0) return;
+  acc.consumeToolArgs(chunk);
+  entry.args += chunk;
+  yield {
+    type: 'tool_call_delta',
+    index: entry.index,
+    id: entry.id,
+    argumentsDelta: chunk,
+  };
+}
+
+function mapResponsesInput(
+  messages: LlmMessage[],
+): Array<Record<string, unknown>> {
   const input: Array<Record<string, unknown>> = [];
 
   for (const msg of messages) {
     switch (msg.role) {
       case 'system':
-        if (msg.content.trim().length > 0) {
-          systemParts.push(msg.content);
-        }
         break;
       case 'user':
-        if (typeof msg.content === 'string') {
-          input.push({ role: 'user', content: msg.content });
-        } else {
-          input.push({
-            role: 'user',
-            content: msg.content.map((part) => {
-              if (part.type === 'text') {
-                return { type: 'input_text', text: part.text };
-              }
-              return {
-                type: 'input_image',
-                image_url: toDataUrl(part),
-                ...(part.detail ? { detail: part.detail } : {}),
-              };
-            }),
-          });
-        }
+        input.push({
+          role: 'user',
+          content:
+            typeof msg.content === 'string'
+              ? msg.content
+              : msg.content.map((part) =>
+                  part.type === 'text'
+                    ? { type: 'input_text', text: part.text }
+                    : {
+                        type: 'input_image',
+                        image_url: toDataUrl(part),
+                        ...(part.detail ? { detail: part.detail } : {}),
+                      },
+                ),
+        });
         break;
       case 'assistant':
         if (msg.content.length > 0) {
@@ -130,49 +163,29 @@ function mapResponsesInput(messages: LlmMessage[]): {
     }
   }
 
-  return {
-    ...(systemParts.length > 0
-      ? { instructions: systemParts.join('\n\n') }
-      : {}),
-    input,
-  };
+  return input;
 }
 
-export async function* streamOpenAiResponses(
+export function streamOpenAiResponses(
   request: LlmRequest,
 ): AsyncGenerator<LlmStreamEvent, LlmResponse, void> {
-  const { target, messages, tools, temperature, maxTokens, signal } = request;
-  const provider = target.providerId ?? target.wire;
-  const secrets = collectTargetSecrets(target);
-  const budget = createOutputBudget(request.maxOutputBytes, provider);
-  const endpointUrl = resolveResponsesEndpointUrl(
-    target.baseUrl,
-    target.apiKey,
-  );
-
+  const { target, messages, tools, temperature, maxTokens } = request;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
     ...target.headers,
   };
-  if (
-    target.apiKey &&
-    !headers.Authorization &&
-    !headers.authorization &&
-    !headers['api-key']
-  ) {
+  if (target.apiKey && !hasHeader(headers, 'authorization', 'api-key')) {
     headers.Authorization = `Bearer ${target.apiKey}`;
   }
 
-  const { instructions, input } = mapResponsesInput(messages);
+  const instructions = extractSystemPrompt(messages);
   const body: Record<string, unknown> = {
     model: target.model,
-    input,
+    input: mapResponsesInput(messages),
     stream: true,
   };
-  if (instructions) {
-    body.instructions = instructions;
-  }
+  if (instructions) body.instructions = instructions;
   if (tools && tools.length > 0) {
     body.tools = tools.map((t) => ({
       type: 'function',
@@ -181,326 +194,181 @@ export async function* streamOpenAiResponses(
       parameters: t.parameters,
     }));
   }
-  if (temperature !== undefined) {
-    body.temperature = temperature;
-  }
-  if (maxTokens !== undefined) {
-    body.max_output_tokens = maxTokens;
-  }
+  if (temperature !== undefined) body.temperature = temperature;
+  if (maxTokens !== undefined) body.max_output_tokens = maxTokens;
 
-  let text = '';
-  let reasoning = '';
-  let finishReason: LlmFinishReason = 'unknown';
-  let usage: LlmUsage | undefined;
-
-  const entries: TrackedToolCall[] = [];
-  const byItemId = new Map<string, TrackedToolCall>();
-  const byOutputIndex = new Map<number, TrackedToolCall>();
-
-  const findEntry = (
-    itemId?: string,
-    outputIndex?: number,
-  ): TrackedToolCall | undefined => {
-    if (itemId && byItemId.has(itemId)) {
-      return byItemId.get(itemId);
-    }
-    if (outputIndex !== undefined && byOutputIndex.has(outputIndex)) {
-      return byOutputIndex.get(outputIndex);
-    }
-    return undefined;
-  };
-
-  for await (const sseEvent of openSseEventStream({
-    url: endpointUrl,
+  return runSseTurn<ResponsesEventPayload, ResponsesState>({
+    request,
+    wireLabel: 'OpenAI Responses',
+    configureUrl(url) {
+      const normalizedPath = url.pathname.replace(/\/+$/, '');
+      if (!normalizedPath.endsWith('/responses')) {
+        url.pathname = `${normalizedPath}/responses`;
+      }
+    },
     headers,
     body,
-    target,
-    signal,
-  })) {
-    const rawData = sseEvent.data.trim();
-    if (!rawData) continue;
-    if (rawData === '[DONE]') break;
+    createState: () => ({
+      entries: [],
+      byItemId: new Map(),
+      byOutputIndex: new Map(),
+    }),
+    *onEvent(payload, sseEvent, state, acc, ctx) {
+      const eventType = payload.type ?? sseEvent.event ?? '';
 
-    let payload: ResponsesEventPayload;
-    try {
-      payload = JSON.parse(rawData) as ResponsesEventPayload;
-    } catch (err) {
-      const msg = redactSecrets(getErrorMessage(err), secrets);
-      throw new LlmError(
-        'STREAM_PARSE_ERROR',
-        `Invalid OpenAI Responses SSE JSON event: ${msg}`,
-        { retryable: false, provider },
-      );
-    }
-
-    const eventType = payload.type ?? sseEvent.event ?? '';
-
-    if (eventType === 'error' || eventType === 'response.failed') {
-      const rawErrMsg =
-        payload.error?.message ??
-        payload.response?.error?.message ??
-        payload.message ??
-        'Responses API stream error';
-      const errType = payload.error?.type ?? payload.response?.error?.type;
-      const retryable =
-        errType === 'server_error' || errType === 'rate_limit_error';
-      throw new LlmError('PROVIDER_ERROR', redactSecrets(rawErrMsg, secrets), {
-        retryable,
-        provider,
-      });
-    }
-
-    if (eventType === 'response.output_text.delta') {
-      if (typeof payload.delta === 'string' && payload.delta.length > 0) {
-        budget.consume(payload.delta);
-        text += payload.delta;
-        yield { type: 'text_delta', text: payload.delta };
+      if (eventType === 'error' || eventType === 'response.failed') {
+        const rawErrMsg =
+          payload.error?.message ??
+          payload.response?.error?.message ??
+          payload.message ??
+          'Responses API stream error';
+        const errType = payload.error?.type ?? payload.response?.error?.type;
+        const retryable =
+          errType === 'server_error' || errType === 'rate_limit_error';
+        throwProviderError(rawErrMsg, retryable, ctx.provider, ctx.secrets);
       }
-      continue;
-    }
 
-    if (
-      eventType === 'response.reasoning_summary_text.delta' ||
-      eventType === 'response.reasoning_text.delta'
-    ) {
-      if (typeof payload.delta === 'string' && payload.delta.length > 0) {
-        budget.consume(payload.delta);
-        reasoning += payload.delta;
-        yield { type: 'reasoning_delta', text: payload.delta };
+      if (eventType === 'response.output_text.delta') {
+        const ev = acc.pushText(payload.delta);
+        if (ev) yield ev;
+        return undefined;
       }
-      continue;
-    }
 
-    if (eventType === 'response.output_item.added' && payload.item) {
-      if (payload.item.type === 'function_call') {
-        const outputIndex = payload.output_index ?? entries.length;
-        const callIndex = entries.length;
+      if (
+        eventType === 'response.reasoning_summary_text.delta' ||
+        eventType === 'response.reasoning_text.delta'
+      ) {
+        const ev = acc.pushReasoning(payload.delta);
+        if (ev) yield ev;
+        return undefined;
+      }
+
+      if (
+        eventType === 'response.output_item.added' &&
+        payload.item?.type === 'function_call'
+      ) {
+        const outputIndex = payload.output_index ?? state.entries.length;
         const id =
           payload.item.call_id ?? payload.item.id ?? `call_${outputIndex}`;
-        const name = payload.item.name ?? '';
-        const entry: TrackedToolCall = {
-          index: callIndex,
-          itemId: payload.item.id,
+        const entry = yield* startToolCall(
+          state,
+          outputIndex,
+          payload.item.id,
           id,
-          name,
-          args: '',
-          started: true,
-          done: false,
-        };
-        entries.push(entry);
-        if (payload.item.id) byItemId.set(payload.item.id, entry);
-        byOutputIndex.set(outputIndex, entry);
-
-        yield { type: 'tool_call_start', index: callIndex, id, name };
-
-        if (
-          typeof payload.item.arguments === 'string' &&
-          payload.item.arguments.length > 0
-        ) {
-          budget.consume(payload.item.arguments);
-          entry.args += payload.item.arguments;
-          yield {
-            type: 'tool_call_delta',
-            index: callIndex,
-            id,
-            argumentsDelta: payload.item.arguments,
-          };
-        }
+          payload.item.name ?? '',
+        );
+        yield* pushToolArgs(entry, payload.item.arguments, acc);
+        return undefined;
       }
-      continue;
-    }
 
-    if (eventType === 'response.function_call_arguments.delta') {
-      let entry = findEntry(payload.item_id, payload.output_index);
-      if (!entry) {
-        const outputIndex = payload.output_index ?? entries.length;
-        const callIndex = entries.length;
-        entry = {
-          index: callIndex,
-          itemId: payload.item_id,
-          id: payload.item_id ?? `call_${outputIndex}`,
-          name: '',
-          args: '',
-          started: true,
-          done: false,
-        };
-        entries.push(entry);
-        if (payload.item_id) byItemId.set(payload.item_id, entry);
-        byOutputIndex.set(outputIndex, entry);
-        yield {
-          type: 'tool_call_start',
-          index: entry.index,
-          id: entry.id,
-          name: entry.name,
-        };
+      if (eventType === 'response.function_call_arguments.delta') {
+        const outputIndex = payload.output_index ?? state.entries.length;
+        const entry =
+          findEntry(state, payload.item_id, payload.output_index) ??
+          (yield* startToolCall(
+            state,
+            outputIndex,
+            payload.item_id,
+            payload.item_id ?? `call_${outputIndex}`,
+            '',
+          ));
+        yield* pushToolArgs(entry, payload.delta, acc);
+        return undefined;
       }
-      if (typeof payload.delta === 'string' && payload.delta.length > 0) {
-        budget.consume(payload.delta);
-        entry.args += payload.delta;
-        yield {
-          type: 'tool_call_delta',
-          index: entry.index,
-          id: entry.id,
-          argumentsDelta: payload.delta,
-        };
-      }
-      continue;
-    }
 
-    if (eventType === 'response.function_call_arguments.done') {
-      const entry = findEntry(payload.item_id, payload.output_index);
-      if (
-        entry &&
-        typeof payload.arguments === 'string' &&
-        entry.args.length === 0 &&
-        payload.arguments.length > 0
-      ) {
-        budget.consume(payload.arguments);
-        entry.args = payload.arguments;
-        yield {
-          type: 'tool_call_delta',
-          index: entry.index,
-          id: entry.id,
-          argumentsDelta: payload.arguments,
-        };
+      if (eventType === 'response.function_call_arguments.done') {
+        const entry = findEntry(state, payload.item_id, payload.output_index);
+        if (entry) yield* pushToolArgs(entry, payload.arguments, acc, true);
+        return undefined;
       }
-      continue;
-    }
 
-    if (eventType === 'response.output_item.done' && payload.item) {
-      if (payload.item.type === 'function_call') {
-        let entry = findEntry(payload.item.id, payload.output_index);
-        if (!entry) {
-          const outputIndex = payload.output_index ?? entries.length;
-          const callIndex = entries.length;
-          const id =
-            payload.item.call_id ?? payload.item.id ?? `call_${outputIndex}`;
-          const name = payload.item.name ?? '';
-          entry = {
-            index: callIndex,
-            itemId: payload.item.id,
-            id,
-            name,
-            args: '',
-            started: true,
-            done: false,
-          };
-          entries.push(entry);
-          if (payload.item.id) byItemId.set(payload.item.id, entry);
-          byOutputIndex.set(outputIndex, entry);
-          yield { type: 'tool_call_start', index: callIndex, id, name };
-        }
-        if (!entry.done) {
-          if (payload.item.call_id) entry.id = payload.item.call_id;
-          if (payload.item.name) entry.name = payload.item.name;
-          if (
-            typeof payload.item.arguments === 'string' &&
-            entry.args.length === 0 &&
-            payload.item.arguments.length > 0
-          ) {
-            budget.consume(payload.item.arguments);
-            entry.args = payload.item.arguments;
-            yield {
-              type: 'tool_call_delta',
-              index: entry.index,
-              id: entry.id,
-              argumentsDelta: payload.item.arguments,
-            };
+      if (eventType === 'response.output_item.done' && payload.item) {
+        if (payload.item.type === 'function_call') {
+          const outputIndex = payload.output_index ?? state.entries.length;
+          const entry =
+            findEntry(state, payload.item.id, payload.output_index) ??
+            (yield* startToolCall(
+              state,
+              outputIndex,
+              payload.item.id,
+              payload.item.call_id ?? payload.item.id ?? `call_${outputIndex}`,
+              payload.item.name ?? '',
+            ));
+          if (!entry.done) {
+            if (payload.item.call_id) entry.id = payload.item.call_id;
+            if (payload.item.name) entry.name = payload.item.name;
+            yield* pushToolArgs(entry, payload.item.arguments, acc, true);
+            entry.done = true;
+            yield acc.recordToolCallDone(
+              entry.index,
+              entry.id,
+              entry.name,
+              entry.args,
+            );
           }
-          entry.done = true;
-          const toolCall: LlmToolCall = {
-            id: entry.id,
-            name: entry.name,
-            argumentsJson: entry.args.trim() === '' ? '{}' : entry.args,
-          };
-          yield { type: 'tool_call_done', index: entry.index, toolCall };
+        } else if (
+          payload.item.type === 'reasoning' &&
+          acc.reasoning.length === 0 &&
+          Array.isArray(payload.item.summary)
+        ) {
+          const summaryText = payload.item.summary
+            .map((s) => s.text ?? '')
+            .filter((s) => s.length > 0)
+            .join('\n');
+          const ev = acc.pushReasoning(summaryText);
+          if (ev) yield ev;
         }
-      } else if (
-        payload.item.type === 'reasoning' &&
-        reasoning.length === 0 &&
-        Array.isArray(payload.item.summary)
-      ) {
-        const summaryText = payload.item.summary
-          .map((s) => s.text ?? '')
-          .filter((s) => s.length > 0)
-          .join('\n');
-        if (summaryText.length > 0) {
-          budget.consume(summaryText);
-          reasoning += summaryText;
-          yield { type: 'reasoning_delta', text: summaryText };
-        }
-      }
-      continue;
-    }
-
-    if (
-      eventType === 'response.completed' ||
-      eventType === 'response.incomplete'
-    ) {
-      const u = payload.response?.usage;
-      if (u) {
-        const inputTokens = u.input_tokens ?? 0;
-        const outputTokens = u.output_tokens ?? 0;
-        usage = {
-          inputTokens,
-          outputTokens,
-          totalTokens: u.total_tokens ?? inputTokens + outputTokens,
-          ...(u.output_tokens_details?.reasoning_tokens !== undefined
-            ? { reasoningTokens: u.output_tokens_details.reasoning_tokens }
-            : {}),
-          ...(u.input_tokens_details?.cached_tokens !== undefined
-            ? { cachedInputTokens: u.input_tokens_details.cached_tokens }
-            : {}),
-        };
-        yield { type: 'usage', usage };
+        return undefined;
       }
 
       if (
-        eventType === 'response.incomplete' ||
-        payload.response?.status === 'incomplete'
+        eventType === 'response.completed' ||
+        eventType === 'response.incomplete'
       ) {
-        finishReason =
-          payload.response?.incomplete_details?.reason === 'max_output_tokens'
-            ? 'length'
-            : 'stop';
-      } else {
-        finishReason = entries.length > 0 ? 'tool_calls' : 'stop';
+        const u = payload.response?.usage;
+        if (u) {
+          const inputTokens = u.input_tokens ?? 0;
+          const outputTokens = u.output_tokens ?? 0;
+          yield acc.setUsage({
+            inputTokens,
+            outputTokens,
+            totalTokens: u.total_tokens ?? inputTokens + outputTokens,
+            ...(u.output_tokens_details?.reasoning_tokens !== undefined
+              ? { reasoningTokens: u.output_tokens_details.reasoning_tokens }
+              : {}),
+            ...(u.input_tokens_details?.cached_tokens !== undefined
+              ? { cachedInputTokens: u.input_tokens_details.cached_tokens }
+              : {}),
+          });
+        }
+
+        const isIncomplete =
+          eventType === 'response.incomplete' ||
+          payload.response?.status === 'incomplete';
+        if (isIncomplete) {
+          acc.setFinishReason(
+            payload.response?.incomplete_details?.reason === 'max_output_tokens'
+              ? 'length'
+              : 'stop',
+          );
+        } else {
+          acc.setFinishReason(state.entries.length > 0 ? 'tool_calls' : 'stop');
+        }
       }
-    }
-  }
-
-  const toolCalls: LlmToolCall[] = [];
-  for (const entry of entries) {
-    const toolCall: LlmToolCall = {
-      id: entry.id,
-      name: entry.name,
-      argumentsJson: entry.args.trim() === '' ? '{}' : entry.args,
-    };
-    toolCalls.push(toolCall);
-    if (!entry.done) {
-      entry.done = true;
-      yield { type: 'tool_call_done', index: entry.index, toolCall };
-    }
-  }
-
-  if (finishReason === 'unknown') {
-    finishReason = toolCalls.length > 0 ? 'tool_calls' : 'stop';
-  }
-
-  const response: LlmResponse = {
-    text,
-    reasoning,
-    toolCalls,
-    finishReason,
-    ...(usage ? { usage } : {}),
-  };
-
-  yield {
-    type: 'done',
-    finishReason,
-    ...(usage ? { usage } : {}),
-    response,
-  };
-
-  return response;
+      return undefined;
+    },
+    *onFinish(state, acc) {
+      for (const entry of state.entries) {
+        if (!entry.done) {
+          entry.done = true;
+          yield acc.recordToolCallDone(
+            entry.index,
+            entry.id,
+            entry.name,
+            entry.args,
+          );
+        }
+      }
+    },
+  });
 }

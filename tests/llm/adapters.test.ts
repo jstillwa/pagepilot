@@ -1,11 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { completeLlm, streamLlm } from '../../src/llm/client';
 import {
-  completeLlm,
   LlmError,
   type LlmMessage,
   type LlmToolDefinition,
-  streamLlm,
-} from '../../src/llm/client';
+} from '../../src/llm/types';
 import {
   collectEvents,
   createChunkedSseResponse,
@@ -737,5 +736,65 @@ describe('WS-3 4-wire SSE adapters', () => {
     expect(response.toolCalls).toEqual([
       { id: 'toolu_fb', name: 'click', argumentsJson: '{"ref":"f0_e7"}' },
     ]);
+  });
+
+  it('uses case-insensitive header checks to avoid Azure dual-auth leakage', async () => {
+    const ssePayload = [
+      'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ].join('');
+
+    let capturedHeaders: Record<string, string> | undefined;
+    globalThis.fetch = vi.fn(async (_input, init) => {
+      capturedHeaders = init?.headers as Record<string, string>;
+      return createChunkedSseResponse(ssePayload, [128]);
+    }) as typeof fetch;
+
+    await completeLlm({
+      target: {
+        wire: 'openai-chat',
+        baseUrl: 'https://my-resource.openai.azure.com/openai/v1',
+        model: 'gpt-4.1',
+        apiKey: 'az-secret-12345',
+        headers: { 'Api-Key': 'az-secret-12345' },
+      },
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+
+    expect(capturedHeaders?.['Api-Key']).toBe('az-secret-12345');
+    expect(capturedHeaders?.Authorization).toBeUndefined();
+    expect(capturedHeaders?.authorization).toBeUndefined();
+  });
+
+  it('rejects non-object SSE JSON payloads like data: null with STREAM_PARSE_ERROR instead of TypeError', async () => {
+    for (const payload of [
+      'data: null\n\n',
+      'data: []\n\n',
+      'data: "hello"\n\n',
+    ]) {
+      globalThis.fetch = vi.fn(
+        async () =>
+          new Response(payload, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          }),
+      ) as typeof fetch;
+
+      await expect(
+        completeLlm({
+          target: {
+            wire: 'openai-chat',
+            baseUrl: 'https://api.openai.com/v1',
+            model: 'gpt-5-mini',
+            apiKey: 'sk-test-non-obj',
+          },
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      ).rejects.toMatchObject({
+        name: 'LlmError',
+        code: 'STREAM_PARSE_ERROR',
+        retryable: false,
+      });
+    }
   });
 });

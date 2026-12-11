@@ -1,11 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  completeLlm,
-  createLlmClient,
-  LlmError,
-  streamLlm,
-  validateProviderUrl,
-} from '../../src/llm/client';
+import { completeLlm, createLlmClient, streamLlm } from '../../src/llm/client';
+import { isValidMockScript, LlmError } from '../../src/llm/types';
+import { validateProviderUrl } from '../../src/llm/url-policy';
 import { collectEvents } from './fixtures';
 
 describe('WS-3 unified client, mock adapter, and URL/secret guards', () => {
@@ -129,6 +125,10 @@ describe('WS-3 unified client, mock adapter, and URL/secret guards', () => {
     const blockedUrls = [
       'http://169.254.169.254/latest/meta-data/',
       'http://169.254.170.2/v2/credentials',
+      'http://[::ffff:127.0.0.1]/v1',
+      'https://[::ffff:127.0.0.1]/v1',
+      'http://[::127.0.0.1]/v1',
+      'http://[::ffff:7f00:1]/v1',
       'http://[::ffff:169.254.169.254]/v1',
       'http://[fd00:ec2::254]/latest/meta-data/',
       'https://[fd00:ec2::254]/latest/meta-data/',
@@ -136,8 +136,11 @@ describe('WS-3 unified client, mock adapter, and URL/secret guards', () => {
       'http://metadata.google.internal./computeMetadata/v1/',
       'https://metadata.google.internal/computeMetadata/v1/',
       'http://[fe80::1]/v1',
+      'https://[ff02::1]/v1',
       'http://[2606:4700:4700::1111]/v1',
       'http://0.0.0.0:11434/v1',
+      'http://0x7f000001:11434/v1',
+      'http://2130706433:11434/v1',
       'http://api.openai.com/v1',
       'file:///etc/passwd',
       'chrome://settings',
@@ -147,6 +150,7 @@ describe('WS-3 unified client, mock adapter, and URL/secret guards', () => {
       'https://generativelanguage.googleapis.com/v1beta?key=AIzaLeakyParam123',
       'https://api.openai.com/v1?api_key=sk-leaky-param-123',
       'https://api.example.com/v1?subscription-key=secretKey123456',
+      'https://api.example.com/v1?my_custom_token=abc',
       'https://api.example.com/v1?custom=secretKey123456',
       'https://api.example.com/v1/secretKey123456',
     ];
@@ -421,5 +425,88 @@ describe('WS-3 unified client, mock adapter, and URL/secret guards', () => {
     });
 
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects SSE comment-flood DoS via pre-decoder raw byte cap and cancels the response stream', async () => {
+    let chunksPulled = 0;
+    let cancelled = false;
+    const commentBlock = new TextEncoder().encode(
+      ': keepalive\n\n'.repeat(5000),
+    ); // ~65 KiB per chunk
+
+    const floodBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        if (chunksPulled > 512) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(commentBlock);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    globalThis.fetch = vi.fn(
+      async () =>
+        new Response(floodBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+    ) as typeof fetch;
+
+    await expect(
+      completeLlm({
+        target: {
+          wire: 'openai-chat',
+          baseUrl: 'https://api.openai.com/v1',
+          model: 'gpt-5-mini',
+          apiKey: 'sk-test-flood',
+        },
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    ).rejects.toMatchObject({
+      code: 'STREAM_PARSE_ERROR',
+      retryable: false,
+    });
+
+    expect(cancelled).toBe(true);
+    expect(chunksPulled).toBeLessThanOrEqual(270);
+  });
+
+  it('enforces maxOutputBytes parity on mock adapter and validates MockScript structurally', async () => {
+    expect(isValidMockScript(null)).toBe(false);
+    expect(isValidMockScript({ turns: [] })).toBe(false);
+    expect(isValidMockScript({ turns: [null] })).toBe(false);
+    expect(isValidMockScript({ turns: [{ text: 123 }] })).toBe(false);
+    expect(isValidMockScript({ turns: [{ toolCalls: [{ name: '' }] }] })).toBe(
+      false,
+    );
+    expect(
+      isValidMockScript({
+        turns: [
+          {
+            reasoning: 'Step',
+            toolCalls: [{ id: 't1', name: 'read_page', arguments: {} }],
+            finishReason: 'tool_calls',
+          },
+        ],
+      }),
+    ).toBe(true);
+
+    await expect(
+      completeLlm({
+        target: { wire: 'mock', baseUrl: 'mock://local', model: 'mock-v1' },
+        messages: [{ role: 'user', content: 'cap test' }],
+        maxOutputBytes: 12,
+        mockScript: {
+          turns: [{ textChunks: ['01234567', '89abcdef'] }],
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: 'STREAM_PARSE_ERROR',
+      retryable: false,
+    });
   });
 });
