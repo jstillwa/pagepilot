@@ -1,12 +1,10 @@
 import { render } from 'preact';
-import { App, type AppProps } from './App';
+import { App } from './App';
 import './styles.css';
 
-export function SidePanelApp(props: AppProps = {}) {
-  return <App {...props} />;
-}
+export { App as SidePanelApp };
 
 const root = document.getElementById('app');
 if (root) {
-  render(<SidePanelApp />, root);
+  render(<App />, root);
 }
