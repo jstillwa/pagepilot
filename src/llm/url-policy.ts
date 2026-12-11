@@ -20,6 +20,16 @@ function decodeURIComponentSafe(value: string): string {
 function urlContainsApiKey(parsed: URL, apiKey: string | undefined): boolean {
   if (!apiKey || apiKey.length === 0) return false;
 
+  const lowerKey = apiKey.toLowerCase();
+  const lowerHost = parsed.hostname.toLowerCase();
+  const hostLabels = lowerHost.split('.').filter(Boolean);
+  if (
+    hostLabels.includes(lowerKey) ||
+    (apiKey.length >= 4 && lowerHost.includes(lowerKey))
+  ) {
+    return true;
+  }
+
   for (const val of parsed.searchParams.values()) {
     if (val === apiKey) return true;
     if (apiKey.length >= 4 && val.includes(apiKey)) return true;
@@ -28,7 +38,9 @@ function urlContainsApiKey(parsed: URL, apiKey: string | undefined): boolean {
   const hashValue = parsed.hash.startsWith('#')
     ? parsed.hash.slice(1)
     : parsed.hash;
-  if (hashValue === apiKey) return true;
+  if (hashValue === apiKey || decodeURIComponentSafe(hashValue) === apiKey) {
+    return true;
+  }
 
   const segments = parsed.pathname.split('/').filter(Boolean);
   for (const seg of segments) {

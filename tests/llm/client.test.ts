@@ -153,6 +153,8 @@ describe('WS-3 unified client, mock adapter, and URL/secret guards', () => {
       'https://api.example.com/v1?my_custom_token=abc',
       'https://api.example.com/v1?custom=secretKey123456',
       'https://api.example.com/v1/secretKey123456',
+      'https://secretKey123456.example.com/v1',
+      'https://sub-secretkey123456.example.com/v1',
     ];
 
     for (const badUrl of blockedUrls) {

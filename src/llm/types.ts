@@ -338,7 +338,3 @@ export function isValidMockScript(value: unknown): value is MockScript {
     value.turns.every(isValidMockTurn)
   );
 }
-
-// Temporary re-exports for callers outside W1-C's write set (migrated in W2-B / W3-A).
-export { stripDataUrlPrefix } from '../shared/base64';
-export { validateProviderUrl } from './url-policy';
