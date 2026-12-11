@@ -166,6 +166,65 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
     ).rejects.toBeInstanceOf(RestrictedSurfaceError);
   });
 
+  it('allows navigate() away from about:blank and newtab start pages to valid https URLs', async () => {
+    const driver = new ZeroCdpDriver();
+    let currentUrl = 'about:blank';
+    let currentTitle = '';
+
+    vi.spyOn(fakeBrowser.tabs, 'get').mockImplementation((async () => ({
+      id: 42,
+      windowId: 1,
+      url: currentUrl,
+      title: currentTitle,
+      active: true,
+      incognito: false,
+      index: 0,
+      highlighted: true,
+      pinned: false,
+    })) as unknown as typeof fakeBrowser.tabs.get);
+
+    vi.spyOn(fakeBrowser.tabs, 'update').mockImplementation((async (
+      _tabId: number,
+      props: { url?: string },
+    ) => {
+      currentUrl = props.url ?? currentUrl;
+      currentTitle = 'Example Domain';
+      setTimeout(() => {
+        void fakeBrowser.webNavigation.onCompleted.trigger({
+          tabId: 42,
+          frameId: 0,
+          url: currentUrl,
+          timeStamp: Date.now(),
+          processId: 1,
+          documentId: 'doc-1',
+          documentLifecycle: 'active',
+          frameType: 'outermost_frame',
+          parentFrameId: -1,
+        });
+      }, 0);
+      return {
+        id: 42,
+        windowId: 1,
+        url: currentUrl,
+        title: currentTitle,
+        active: true,
+        incognito: false,
+        index: 0,
+        highlighted: true,
+        pinned: false,
+      };
+    }) as unknown as typeof fakeBrowser.tabs.update);
+
+    const res = await driver.navigate({
+      tabId: 42,
+      url: 'https://example.com',
+    });
+    expect(res).toEqual({
+      url: 'https://example.com',
+      title: 'Example Domain',
+    });
+  });
+
   it('stitches multi-frame snapshots, skips <10x10 and permission-denied child frames, and routes actions by frameId', async () => {
     const driver = new ZeroCdpDriver();
     vi.spyOn(fakeBrowser.tabs, 'get').mockImplementation((async () => ({

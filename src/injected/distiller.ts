@@ -754,6 +754,7 @@ export function distillFrame(
       scrollMetrics !== null;
 
     let assignedRef: string | undefined;
+    let distilledEl: DistilledElement | undefined;
     if (isActionable && elements.length < maxElements) {
       assignedRef = nextRef();
       refStore.set(assignedRef, el);
@@ -923,6 +924,7 @@ export function distillFrame(
       }
 
       elements.push(distilled);
+      distilledEl = distilled;
     }
 
     const childNodesResult: AriaTreeNode[] = [];
@@ -966,20 +968,23 @@ export function distillFrame(
       role,
     };
     if (assignedRef) treeNode.ref = assignedRef;
-    const nodeName = assignedRef
-      ? elements[elements.length - 1]?.name
-      : getAccessibleName(el);
+    const nodeName = distilledEl ? distilledEl.name : getAccessibleName(el);
     if (nodeName) treeNode.name = nodeName;
     if (role === 'heading' && /^h[1-6]$/.test(tag)) {
       treeNode.level = Number.parseInt(tag.slice(1), 10);
     }
-    if (assignedRef) {
-      const last = elements[elements.length - 1];
-      if (last?.value !== undefined) treeNode.value = last.value;
-      if (last?.checked !== undefined) treeNode.checked = last.checked;
-      if (last?.expanded !== undefined) treeNode.expanded = last.expanded;
-      if (last?.disabled) treeNode.disabled = true;
-      if (last?.selected !== undefined) treeNode.selected = last.selected;
+    if (distilledEl) {
+      if (distilledEl.value !== undefined) treeNode.value = distilledEl.value;
+      if (distilledEl.checked !== undefined) {
+        treeNode.checked = distilledEl.checked;
+      }
+      if (distilledEl.expanded !== undefined) {
+        treeNode.expanded = distilledEl.expanded;
+      }
+      if (distilledEl.disabled) treeNode.disabled = true;
+      if (distilledEl.selected !== undefined) {
+        treeNode.selected = distilledEl.selected;
+      }
     }
     if (childNodesResult.length > 0) {
       treeNode.children = childNodesResult;

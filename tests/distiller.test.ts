@@ -280,4 +280,59 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
       { x: 10, y: 20, width: 200, height: 36 },
     ]);
   });
+
+  it('preserves treeNode metadata on actionable containers (<select> with options, scroll container with child buttons)', () => {
+    document.body.innerHTML = `
+      <label id="country-label">Country</label>
+      <select id="country-select" aria-labelledby="country-label">
+        <option value="us">United States</option>
+        <option value="ca" selected>Canada</option>
+        <option value="uk" disabled>United Kingdom</option>
+      </select>
+      <div id="scroll-box" aria-label="Results List" style="overflow-y: auto; height: 120px">
+        <button type="button" disabled>First Child</button>
+        <button type="button">Last Child</button>
+      </div>
+    `;
+
+    const scrollBox = document.getElementById('scroll-box') as HTMLElement;
+    Object.defineProperty(scrollBox, 'scrollHeight', { value: 480 });
+    Object.defineProperty(scrollBox, 'clientHeight', { value: 120 });
+
+    const res = distillFrame({ frameId: 0 });
+    expect(res.skipped).toBe(false);
+    if (res.skipped) return;
+
+    const selectRef = res.elements.find((e) => e.tag === 'select')?.ref;
+    const scrollRef = res.elements.find((e) => e.name === 'Results List')?.ref;
+    expect(selectRef).toBeDefined();
+    expect(scrollRef).toBeDefined();
+
+    const selectNode = res.tree.children?.find((n) => n.ref === selectRef);
+    expect(selectNode).toMatchObject({
+      role: 'combobox',
+      ref: selectRef,
+      name: 'Country',
+      value: 'ca',
+    });
+    expect(selectNode?.selected).toBeUndefined();
+    expect(selectNode?.disabled).toBeUndefined();
+    expect(selectNode?.children?.map((c) => c.name)).toEqual([
+      'United States',
+      'Canada',
+      'United Kingdom',
+    ]);
+
+    const scrollNode = res.tree.children?.find((n) => n.ref === scrollRef);
+    expect(scrollNode).toMatchObject({
+      role: 'generic',
+      ref: scrollRef,
+      name: 'Results List',
+    });
+    expect(scrollNode?.disabled).toBeUndefined();
+    expect(scrollNode?.children?.map((c) => c.name)).toEqual([
+      'First Child',
+      'Last Child',
+    ]);
+  });
 });

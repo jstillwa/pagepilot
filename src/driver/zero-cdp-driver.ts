@@ -437,11 +437,20 @@ export class ZeroCdpDriver implements BrowserDriver {
       'ref' in command ? command.ref : undefined,
     );
 
-    const results = await browser.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
-      func: actuateInFrame,
-      args: [command],
-    });
+    let results: Array<Browser.scripting.InjectionResult<ActionReceipt>>;
+    try {
+      results = await browser.scripting.executeScript({
+        target: { tabId, frameIds: [frameId] },
+        func: actuateInFrame,
+        args: [command],
+      });
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      if (isPermissionErrorMessage(msg)) {
+        throw new DriverPermissionError(msg);
+      }
+      throw err;
+    }
 
     const receipt: ActionReceipt = results[0]?.result ?? {
       dispatched: false,
@@ -466,11 +475,6 @@ export class ZeroCdpDriver implements BrowserDriver {
   ): Promise<{ url: string; title: string }> {
     assertAllowedPageUrl(params.url);
     const { tabId, url, waitUntil = 'complete' } = params;
-
-    const existing = await browser.tabs.get(tabId);
-    if (existing.url) {
-      assertAllowedPageUrl(existing.url);
-    }
 
     const NAVIGATION_TIMEOUT_MS = 30_000;
 
