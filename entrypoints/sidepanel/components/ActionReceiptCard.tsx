@@ -1,5 +1,6 @@
-import { useState } from 'preact/hooks';
+import { useMemo, useState } from 'preact/hooks';
 import type { CheckpointToolReceipt } from '../../../src/agent/session-store';
+import { redactReceipt, redactText } from '../../../src/safety/redactor';
 
 export interface ActionReceiptCardProps {
   receipt: CheckpointToolReceipt;
@@ -7,6 +8,22 @@ export interface ActionReceiptCardProps {
 
 export function ActionReceiptCard({ receipt }: ActionReceiptCardProps) {
   const [expanded, setExpanded] = useState(false);
+
+  const safeSummary = useMemo(
+    () => redactText(receipt.summary),
+    [receipt.summary],
+  );
+  const safeErrorCode = useMemo(
+    () => (receipt.errorCode ? redactText(receipt.errorCode) : undefined),
+    [receipt.errorCode],
+  );
+  const formattedSafeData = useMemo(
+    () =>
+      receipt.data !== undefined
+        ? JSON.stringify(redactReceipt(receipt.data), null, 2)
+        : null,
+    [receipt.data],
+  );
 
   return (
     <div
@@ -27,7 +44,7 @@ export function ActionReceiptCard({ receipt }: ActionReceiptCardProps) {
         {receipt.tabId !== undefined ? (
           <span className="receipt-tab">tab {receipt.tabId}</span>
         ) : null}
-        <span className="receipt-summary">{receipt.summary}</span>
+        <span className="receipt-summary">{safeSummary}</span>
         <span className="receipt-chevron" aria-hidden="true">
           {expanded ? '▾' : '▸'}
         </span>
@@ -37,14 +54,14 @@ export function ActionReceiptCard({ receipt }: ActionReceiptCardProps) {
         <div className="receipt-details" data-testid="receipt-details">
           <div className="receipt-meta">
             <span>Turn {receipt.turn}</span>
-            {receipt.errorCode ? (
-              <span className="badge badge-danger">{receipt.errorCode}</span>
+            {safeErrorCode ? (
+              <span className="badge badge-danger">{safeErrorCode}</span>
             ) : null}
             <span>{new Date(receipt.timestamp).toLocaleTimeString()}</span>
           </div>
-          {receipt.data !== undefined ? (
+          {formattedSafeData !== null ? (
             <pre className="receipt-json">
-              <code>{JSON.stringify(receipt.data, null, 2)}</code>
+              <code>{formattedSafeData}</code>
             </pre>
           ) : null}
         </div>

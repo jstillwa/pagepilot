@@ -1,3 +1,5 @@
+import { PBKDF2_ITERATIONS } from '../../../src/vault/crypto';
+
 export interface ProminentDisclosureProps {
   onAccept: () => void;
   busy?: boolean;
@@ -31,8 +33,9 @@ export function ProminentDisclosure({
           <li>
             <strong>Encrypted Key Vault (Default):</strong> API keys are
             encrypted at rest in extension local storage using WebCrypto
-            AES-256-GCM (PBKDF2-SHA256, 600,000 iterations) and kept in RAM-only
-            session storage while unlocked.
+            AES-256-GCM (PBKDF2-SHA256,{' '}
+            {PBKDF2_ITERATIONS.toLocaleString('en-US')} iterations) and kept in
+            RAM-only session storage while unlocked.
           </li>
           <li>
             <strong>Read-Only Default &amp; Action Gates:</strong> Sessions

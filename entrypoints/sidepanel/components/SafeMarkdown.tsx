@@ -1,4 +1,5 @@
 import type { ComponentChildren } from 'preact';
+import { useMemo } from 'preact/hooks';
 
 function parseSafeHttpUrl(rawUrl: string): string | null {
   try {
@@ -13,7 +14,11 @@ function parseSafeHttpUrl(rawUrl: string): string | null {
 }
 
 const INLINE_TOKEN_RE =
-  /(!\[([^\]]*)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|\[([^\]]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*)/g;
+  /!\[(?<imgAlt>[^\]]*)\]\((?<imgUrl>[^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|\[(?<linkText>[^\]]+)\]\((?<linkUrl>[^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|`(?<code>[^`]+)`|\*\*(?<bold>[^*]+)\*\*|\*(?<italic>[^*]+)\*/g;
+
+const HEADING_LINE_RE = /^(#{1,3})\s+(.*)$/;
+const UL_LINE_RE = /^\s*[-*]\s+/;
+const OL_LINE_RE = /^\s*\d+\.\s+/;
 
 function renderInlineMarkdown(
   text: string,
@@ -23,18 +28,17 @@ function renderInlineMarkdown(
   let lastIndex = 0;
   let tokenIndex = 0;
 
-  INLINE_TOKEN_RE.lastIndex = 0;
-  let match: RegExpExecArray | null = INLINE_TOKEN_RE.exec(text);
-
-  while (match !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index));
+  for (const match of text.matchAll(INLINE_TOKEN_RE)) {
+    const matchIndex = match.index ?? 0;
+    if (matchIndex > lastIndex) {
+      nodes.push(text.slice(lastIndex, matchIndex));
     }
 
     const key = `${keyPrefix}-${tokenIndex++}`;
+    const groups = match.groups;
 
-    if (match[1]?.startsWith('![')) {
-      const altText = match[2] ?? '';
+    if (groups?.imgUrl !== undefined) {
+      const altText = groups.imgAlt ?? '';
       nodes.push(
         <span
           key={key}
@@ -45,10 +49,8 @@ function renderInlineMarkdown(
           [Remote image blocked{altText ? `: ${altText}` : ''}]
         </span>,
       );
-    } else if (match[4] !== undefined && match[5] !== undefined) {
-      const label = match[4];
-      const rawUrl = match[5];
-      const safeUrl = parseSafeHttpUrl(rawUrl);
+    } else if (groups?.linkText !== undefined && groups.linkUrl !== undefined) {
+      const safeUrl = parseSafeHttpUrl(groups.linkUrl);
       if (safeUrl) {
         nodes.push(
           <a
@@ -58,30 +60,29 @@ function renderInlineMarkdown(
             rel="noopener noreferrer"
             className="safe-link"
           >
-            {label}
+            {groups.linkText}
           </a>,
         );
       } else {
         nodes.push(
           <span key={key} className="blocked-link" data-blocked-link="true">
-            {label} ({rawUrl})
+            {groups.linkText} ({groups.linkUrl})
           </span>,
         );
       }
-    } else if (match[6] !== undefined) {
+    } else if (groups?.code !== undefined) {
       nodes.push(
         <code key={key} className="inline-code">
-          {match[6]}
+          {groups.code}
         </code>,
       );
-    } else if (match[7] !== undefined) {
-      nodes.push(<strong key={key}>{match[7]}</strong>);
-    } else if (match[8] !== undefined) {
-      nodes.push(<em key={key}>{match[8]}</em>);
+    } else if (groups?.bold !== undefined) {
+      nodes.push(<strong key={key}>{groups.bold}</strong>);
+    } else if (groups?.italic !== undefined) {
+      nodes.push(<em key={key}>{groups.italic}</em>);
     }
 
-    lastIndex = match.index + match[0].length;
-    match = INLINE_TOKEN_RE.exec(text);
+    lastIndex = matchIndex + match[0].length;
   }
 
   if (lastIndex < text.length) {
@@ -100,133 +101,118 @@ export interface SafeMarkdownProps {
  * Never uses innerHTML/dangerouslySetInnerHTML and never loads remote images.
  */
 export function SafeMarkdown({ text }: SafeMarkdownProps) {
-  if (!text) {
-    return null;
-  }
+  const blocks = useMemo(() => {
+    if (!text) {
+      return null;
+    }
 
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  const blocks: ComponentChildren[] = [];
-  let i = 0;
-  let blockKey = 0;
+    const lines = text.split(/\r?\n/);
+    const renderedBlocks: ComponentChildren[] = [];
+    let i = 0;
+    let blockKey = 0;
 
-  while (i < lines.length) {
-    const line = lines[i] ?? '';
+    while (i < lines.length) {
+      const startIndex = i;
+      const line = lines[i] ?? '';
 
-    if (line.trimStart().startsWith('```')) {
-      const lang = line.trimStart().slice(3).trim();
-      const codeLines: string[] = [];
-      i += 1;
+      if (line.trimStart().startsWith('```')) {
+        const lang = line.trimStart().slice(3).trim();
+        const codeLines: string[] = [];
+        i += 1;
+        while (
+          i < lines.length &&
+          !(lines[i] ?? '').trimStart().startsWith('```')
+        ) {
+          codeLines.push(lines[i] ?? '');
+          i += 1;
+        }
+        if (i < lines.length) {
+          i += 1;
+        }
+        renderedBlocks.push(
+          <pre key={`code-${blockKey++}`} className="code-block">
+            {lang ? <div className="code-lang">{lang}</div> : null}
+            <code>{codeLines.join('\n')}</code>
+          </pre>,
+        );
+        continue;
+      }
+
+      const headingMatch = HEADING_LINE_RE.exec(line);
+      if (headingMatch?.[1] && headingMatch[2] !== undefined) {
+        const level = headingMatch[1].length;
+        const Tag = `h${level + 2}` as 'h3' | 'h4' | 'h5';
+        const key = `h-${blockKey++}`;
+        renderedBlocks.push(
+          <Tag key={key} className={`md-h${level}`}>
+            {renderInlineMarkdown(headingMatch[2], key)}
+          </Tag>,
+        );
+        i += 1;
+        continue;
+      }
+
+      const listSpec = UL_LINE_RE.test(line)
+        ? { tag: 'ul' as const, pattern: UL_LINE_RE }
+        : OL_LINE_RE.test(line)
+          ? { tag: 'ol' as const, pattern: OL_LINE_RE }
+          : null;
+      if (listSpec) {
+        const ListTag = listSpec.tag;
+        const items: ComponentChildren[] = [];
+        const listKey = `${listSpec.tag}-${blockKey++}`;
+        while (i < lines.length && listSpec.pattern.test(lines[i] ?? '')) {
+          const itemText = (lines[i] ?? '').replace(listSpec.pattern, '');
+          const itemKey = `${listKey}-${items.length}`;
+          items.push(
+            <li key={itemKey}>{renderInlineMarkdown(itemText, itemKey)}</li>,
+          );
+          i += 1;
+        }
+        renderedBlocks.push(
+          <ListTag key={listKey} className="md-list">
+            {items}
+          </ListTag>,
+        );
+        continue;
+      }
+
+      if (line.trim() === '') {
+        i += 1;
+        continue;
+      }
+
+      const paraLines: string[] = [];
       while (
         i < lines.length &&
-        !(lines[i] ?? '').trimStart().startsWith('```')
+        (lines[i] ?? '').trim() !== '' &&
+        !(lines[i] ?? '').trimStart().startsWith('```') &&
+        !HEADING_LINE_RE.test(lines[i] ?? '') &&
+        !UL_LINE_RE.test(lines[i] ?? '') &&
+        !OL_LINE_RE.test(lines[i] ?? '')
       ) {
-        codeLines.push(lines[i] ?? '');
+        paraLines.push(lines[i] ?? '');
         i += 1;
       }
-      if (i < lines.length) {
+
+      if (i === startIndex) {
+        paraLines.push(line);
         i += 1;
       }
-      blocks.push(
-        <pre key={`code-${blockKey++}`} className="code-block">
-          {lang ? <div className="code-lang">{lang}</div> : null}
-          <code>{codeLines.join('\n')}</code>
-        </pre>,
+
+      const pKey = `p-${blockKey++}`;
+      renderedBlocks.push(
+        <p key={pKey} className="md-paragraph">
+          {renderInlineMarkdown(paraLines.join('\n'), pKey)}
+        </p>,
       );
-      continue;
     }
 
-    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(line);
-    if (headingMatch?.[1] && headingMatch[2] !== undefined) {
-      const level = headingMatch[1].length;
-      const content = renderInlineMarkdown(headingMatch[2], `h-${blockKey}`);
-      const key = `h-${blockKey++}`;
-      if (level === 1) {
-        blocks.push(
-          <h3 key={key} className="md-h1">
-            {content}
-          </h3>,
-        );
-      } else if (level === 2) {
-        blocks.push(
-          <h4 key={key} className="md-h2">
-            {content}
-          </h4>,
-        );
-      } else {
-        blocks.push(
-          <h5 key={key} className="md-h3">
-            {content}
-          </h5>,
-        );
-      }
-      i += 1;
-      continue;
-    }
+    return renderedBlocks;
+  }, [text]);
 
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: ComponentChildren[] = [];
-      const listKey = `ul-${blockKey++}`;
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i] ?? '')) {
-        const itemText = (lines[i] ?? '').replace(/^\s*[-*]\s+/, '');
-        items.push(
-          <li key={`${listKey}-${items.length}`}>
-            {renderInlineMarkdown(itemText, `${listKey}-${items.length}`)}
-          </li>,
-        );
-        i += 1;
-      }
-      blocks.push(
-        <ul key={listKey} className="md-list">
-          {items}
-        </ul>,
-      );
-      continue;
-    }
-
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: ComponentChildren[] = [];
-      const listKey = `ol-${blockKey++}`;
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i] ?? '')) {
-        const itemText = (lines[i] ?? '').replace(/^\s*\d+\.\s+/, '');
-        items.push(
-          <li key={`${listKey}-${items.length}`}>
-            {renderInlineMarkdown(itemText, `${listKey}-${items.length}`)}
-          </li>,
-        );
-        i += 1;
-      }
-      blocks.push(
-        <ol key={listKey} className="md-list">
-          {items}
-        </ol>,
-      );
-      continue;
-    }
-
-    if (line.trim() === '') {
-      i += 1;
-      continue;
-    }
-
-    const paraLines: string[] = [];
-    while (
-      i < lines.length &&
-      (lines[i] ?? '').trim() !== '' &&
-      !(lines[i] ?? '').trimStart().startsWith('```') &&
-      !/^(#{1,3})\s+/.test(lines[i] ?? '') &&
-      !/^\s*[-*]\s+/.test(lines[i] ?? '') &&
-      !/^\s*\d+\.\s+/.test(lines[i] ?? '')
-    ) {
-      paraLines.push(lines[i] ?? '');
-      i += 1;
-    }
-
-    const pKey = `p-${blockKey++}`;
-    blocks.push(
-      <p key={pKey} className="md-paragraph">
-        {renderInlineMarkdown(paraLines.join('\n'), pKey)}
-      </p>,
-    );
+  if (!blocks) {
+    return null;
   }
 
   return <div className="safe-markdown">{blocks}</div>;
