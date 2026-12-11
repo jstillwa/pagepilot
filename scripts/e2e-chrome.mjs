@@ -229,7 +229,7 @@ function startFixtureServer() {
   });
 }
 
-async function startXvfbIfNeeded() {
+async function startXvfbIfNeeded(resources) {
   if (process.env.DISPLAY) {
     return { display: process.env.DISPLAY, process: null };
   }
@@ -250,12 +250,19 @@ async function startXvfbIfNeeded() {
       shell: false,
     },
   );
+  resources.xvfbProc = xvfb;
 
-  await waitFor(() => existsSync(`/tmp/.X11-unix/X${displayNum}`), {
-    timeoutMs: 8000,
-    intervalMs: 100,
-    label: `Xvfb socket ${display}`,
-  });
+  try {
+    await waitFor(() => existsSync(`/tmp/.X11-unix/X${displayNum}`), {
+      timeoutMs: 8000,
+      intervalMs: 100,
+      label: `Xvfb socket ${display}`,
+    });
+  } catch (err) {
+    await killAndWait(xvfb);
+    resources.xvfbProc = null;
+    throw err;
+  }
 
   return { display, process: xvfb };
 }
@@ -346,7 +353,39 @@ class CdpClient {
   }
 }
 
-async function launchChrome(display, userDataDir, initialUrl) {
+async function killAndWait(proc, graceMs = 1500) {
+  if (!proc || proc.exitCode !== null || proc.killed) {
+    return;
+  }
+  await new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(forceTimer);
+      resolve();
+    };
+    proc.once('exit', done);
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      done();
+      return;
+    }
+    const forceTimer = setTimeout(() => {
+      try {
+        if (proc.exitCode === null) {
+          proc.kill('SIGKILL');
+        }
+      } catch {
+        // Ignore kill failures on already exited processes.
+      }
+      setTimeout(done, 250);
+    }, graceMs);
+  });
+}
+
+async function launchChrome(display, userDataDir, initialUrl, resources) {
   const env = { ...process.env, DISPLAY: display };
   const chrome = spawn(
     CHROME_BIN,
@@ -367,36 +406,43 @@ async function launchChrome(display, userDataDir, initialUrl) {
       shell: false,
     },
   );
+  resources.chromeProc = chrome;
 
   let stderr = '';
-  const wsUrl = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(
-        new Error(
-          `Timed out waiting for Chrome DevTools WS. stderr:\n${stderr}`,
-        ),
-      );
-    }, 20_000);
+  try {
+    const wsUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(
+          new Error(
+            `Timed out waiting for Chrome DevTools WS. stderr:\n${stderr}`,
+          ),
+        );
+      }, 20_000);
 
-    chrome.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
-      const match = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr);
-      if (match?.[1]) {
+      chrome.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+        const match = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr);
+        if (match?.[1]) {
+          clearTimeout(timer);
+          resolve(match[1]);
+        }
+      });
+      chrome.on('exit', (code) => {
         clearTimeout(timer);
-        resolve(match[1]);
-      }
+        reject(
+          new Error(
+            `Chrome exited prematurely with code ${code}. stderr:\n${stderr}`,
+          ),
+        );
+      });
     });
-    chrome.on('exit', (code) => {
-      clearTimeout(timer);
-      reject(
-        new Error(
-          `Chrome exited prematurely with code ${code}. stderr:\n${stderr}`,
-        ),
-      );
-    });
-  });
 
-  return { chrome, wsUrl };
+    return { chrome, wsUrl };
+  } catch (err) {
+    await killAndWait(chrome);
+    resources.chromeProc = null;
+    throw err;
+  }
 }
 
 async function main() {
@@ -406,34 +452,69 @@ async function main() {
   );
   assert(existsSync(CHROME_BIN), `Missing Chrome binary at ${CHROME_BIN}.`);
 
-  const globalTimer = setTimeout(() => {
-    console.error(`E2E exceeded ${E2E_TIMEOUT_MS}ms hard limit; aborting.`);
-    process.exit(1);
-  }, E2E_TIMEOUT_MS);
+  const resources = {
+    userDataDir: mkdtempSync(path.join(os.tmpdir(), 'byok-e2e-chrome-')),
+    server: null,
+    xvfbProc: null,
+    chromeProc: null,
+    cdp: null,
+    cleanupPromise: null,
+  };
 
-  const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'byok-e2e-chrome-'));
-  let server;
-  let xvfbHandle;
-  let chromeProc;
-  let cdp;
+  const cleanup = () => {
+    if (resources.cleanupPromise) {
+      return resources.cleanupPromise;
+    }
+    resources.cleanupPromise = (async () => {
+      resources.cdp?.close();
+      await killAndWait(resources.chromeProc);
+      await killAndWait(resources.xvfbProc);
+      if (resources.server) {
+        await new Promise((resolve) => {
+          resources.server.close(() => resolve());
+        }).catch(() => {});
+      }
+      if (resources.userDataDir) {
+        rmSync(resources.userDataDir, { recursive: true, force: true });
+      }
+    })();
+    return resources.cleanupPromise;
+  };
 
-  try {
+  const onSignal = (signal) => {
+    console.error(`Received ${signal}; cleaning up E2E resources...`);
+    void cleanup().finally(() => process.exit(1));
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+
+  let globalTimer;
+  const deadlinePromise = new Promise((_, reject) => {
+    globalTimer = setTimeout(() => {
+      reject(
+        new Error(`E2E exceeded ${E2E_TIMEOUT_MS}ms hard limit; aborting.`),
+      );
+    }, E2E_TIMEOUT_MS);
+  });
+
+  const runSuite = async () => {
     const fixture = await startFixtureServer();
-    server = fixture.server;
+    resources.server = fixture.server;
     const baseUrl = fixture.baseUrl;
     console.log(`Fixture HTTP server listening on ${baseUrl}`);
 
-    xvfbHandle = await startXvfbIfNeeded();
+    const xvfbHandle = await startXvfbIfNeeded(resources);
     const displayEnv = { ...process.env, DISPLAY: xvfbHandle.display };
 
     const launched = await launchChrome(
       xvfbHandle.display,
-      userDataDir,
+      resources.userDataDir,
       `${baseUrl}/app`,
+      resources,
     );
-    chromeProc = launched.chrome;
 
-    cdp = new CdpClient(launched.wsUrl);
+    const cdp = new CdpClient(launched.wsUrl);
+    resources.cdp = cdp;
     await cdp.connect();
 
     const loadRes = await cdp.send('Extensions.loadUnpacked', {
@@ -991,19 +1072,15 @@ async function main() {
     );
 
     console.log('ALL CHROME E2E SMOKE CHECKS PASSED!');
+  };
+
+  try {
+    await Promise.race([runSuite(), deadlinePromise]);
   } finally {
     clearTimeout(globalTimer);
-    cdp?.close();
-    if (chromeProc) {
-      chromeProc.kill('SIGKILL');
-    }
-    if (xvfbHandle?.process) {
-      xvfbHandle.process.kill('SIGKILL');
-    }
-    if (server) {
-      server.close();
-    }
-    rmSync(userDataDir, { recursive: true, force: true });
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    await cleanup();
   }
 }
 

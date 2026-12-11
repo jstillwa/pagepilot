@@ -1,8 +1,9 @@
 import { browser } from 'wxt/browser';
-import type { MockScript } from '../../src/llm/types';
+import { type MockScript, validateProviderUrl } from '../../src/llm/types';
 import {
   getProviderProfile,
   isProviderId,
+  normalizeProviderBaseUrl,
   type ProviderId,
 } from '../../src/providers/registry';
 import type { DomainPolicyConfig } from '../../src/safety/domain-policy';
@@ -69,7 +70,24 @@ export function formatDomainListText(entries?: readonly string[]): string {
   return entries.join('\n');
 }
 
-function sanitizeUiSettings(raw: unknown): SidePanelUiSettings {
+/**
+ * Validates and normalizes a user-configured provider base URL before it is
+ * persisted to browser.storage.local (INV-004). Rejects embedded credentials,
+ * secret-bearing query params, disallowed schemes, or URLs containing apiKey.
+ */
+export function validateCustomBaseUrl(rawUrl: string, apiKey?: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  validateProviderUrl(trimmed, apiKey);
+  return normalizeProviderBaseUrl(trimmed);
+}
+
+function sanitizeUiSettings(
+  raw: unknown,
+  options: { strictBaseUrl?: boolean; apiKey?: string } = {},
+): SidePanelUiSettings {
   const defaults = getDefaultUiSettings();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return defaults;
@@ -86,8 +104,20 @@ function sanitizeUiSettings(raw: unknown): SidePanelUiSettings {
       ? obj.model.trim()
       : profile.defaultModel;
 
-  const customBaseUrl =
+  const rawBaseUrl =
     typeof obj.customBaseUrl === 'string' ? obj.customBaseUrl.trim() : '';
+  let customBaseUrl = '';
+  if (rawBaseUrl.length > 0) {
+    if (options.strictBaseUrl) {
+      customBaseUrl = validateCustomBaseUrl(rawBaseUrl, options.apiKey);
+    } else {
+      try {
+        customBaseUrl = validateCustomBaseUrl(rawBaseUrl, options.apiKey);
+      } catch {
+        customBaseUrl = '';
+      }
+    }
+  }
 
   const rawPolicy =
     obj.domainPolicy &&
@@ -153,7 +183,9 @@ export async function loadUiSettings(
 ): Promise<SidePanelUiSettings> {
   try {
     const res = await storage.get(UI_SETTINGS_STORAGE_KEY);
-    return sanitizeUiSettings(res[UI_SETTINGS_STORAGE_KEY]);
+    return sanitizeUiSettings(res[UI_SETTINGS_STORAGE_KEY], {
+      strictBaseUrl: false,
+    });
   } catch {
     return getDefaultUiSettings();
   }
@@ -162,8 +194,12 @@ export async function loadUiSettings(
 export async function saveUiSettings(
   settings: SidePanelUiSettings,
   storage: StorageAreaGetterSetter = browser.storage.local,
+  options: { apiKey?: string } = {},
 ): Promise<SidePanelUiSettings> {
-  const sanitized = sanitizeUiSettings(settings);
+  const sanitized = sanitizeUiSettings(settings, {
+    strictBaseUrl: true,
+    apiKey: options.apiKey,
+  });
   await storage.set({ [UI_SETTINGS_STORAGE_KEY]: sanitized });
   return sanitized;
 }

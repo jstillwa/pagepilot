@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { MockScript } from '../../../src/llm/types';
 import {
   getOllamaOriginsHint,
@@ -12,6 +12,7 @@ import {
 import {
   VaultLocalAccessLevelError,
   type VaultMode,
+  VaultReauthRequiredError,
   type VaultStatus,
   type VaultStore,
 } from '../../../src/vault/vault-store';
@@ -20,13 +21,18 @@ import {
   isValidMockScript,
   parseDomainListText,
   type SidePanelUiSettings,
+  validateCustomBaseUrl,
 } from '../storage';
 
 export interface SettingsDrawerProps {
   open: boolean;
+  initialFocusTarget?: 'settings' | 'vault';
   onClose: () => void;
   settings: SidePanelUiSettings;
-  onUpdateSettings: (next: SidePanelUiSettings) => Promise<void>;
+  onUpdateSettings: (
+    next: SidePanelUiSettings,
+    options?: { apiKey?: string },
+  ) => Promise<void>;
   vaultStore: VaultStore;
   vaultStatus: VaultStatus | null;
   onRefreshVaultStatus: () => Promise<void>;
@@ -40,8 +46,22 @@ export interface SettingsDrawerProps {
   ) => Promise<void>;
 }
 
+interface PendingReauthAction {
+  readonly action: 'save' | 'remove';
+  readonly providerId: ProviderId;
+  readonly apiKey?: string;
+  readonly baseUrl?: string;
+}
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+const OLLAMA_ORIGINS_CMD =
+  'OLLAMA_ORIGINS="chrome-extension://*,moz-extension://*" ollama serve';
+
 export function SettingsDrawer({
   open,
+  initialFocusTarget = 'settings',
   onClose,
   settings,
   onUpdateSettings,
@@ -57,6 +77,10 @@ export function SettingsDrawer({
   const profiles = listProviderProfiles();
   const activeProfile = getProviderProfile(settings.providerId);
 
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const vaultHeadingRef = useRef<HTMLHeadingElement | null>(null);
+
   const [modelInput, setModelInput] = useState(settings.model);
   const [baseUrlInput, setBaseUrlInput] = useState(settings.customBaseUrl);
   const [apiKeyInput, setApiKeyInput] = useState('');
@@ -65,6 +89,13 @@ export function SettingsDrawer({
 
   const [passphraseInput, setPassphraseInput] = useState('');
   const [confirmPassphraseInput, setConfirmPassphraseInput] = useState('');
+  const [modePassphraseInput, setModePassphraseInput] = useState('');
+  const [modeConfirmPassphraseInput, setModeConfirmPassphraseInput] =
+    useState('');
+  const [reauthPending, setReauthPending] =
+    useState<PendingReauthAction | null>(null);
+  const [reauthPassphraseInput, setReauthPassphraseInput] = useState('');
+
   const [selectedVaultMode, setSelectedVaultMode] = useState<VaultMode>(
     vaultStatus?.mode ?? 'vault',
   );
@@ -87,7 +118,11 @@ export function SettingsDrawer({
   );
 
   const [localMockJson, setLocalMockJson] = useState(mockScriptText);
-  const [ollamaRuleResult, setOllamaRuleResult] = useState<string | null>(null);
+  const [ollamaRuleResult, setOllamaRuleResult] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const [copiedOllama, setCopiedOllama] = useState(false);
   const [feedback, setFeedback] = useState<{
     kind: 'ok' | 'err';
     text: string;
@@ -113,6 +148,11 @@ export function SettingsDrawer({
   useEffect(() => {
     if (vaultStatus) {
       setSelectedVaultMode(vaultStatus.mode);
+    }
+  }, [vaultStatus?.mode]);
+
+  useEffect(() => {
+    if (vaultStatus) {
       setHasStoredKey(vaultStatus.providerIds.includes(settings.providerId));
     }
   }, [vaultStatus, settings.providerId]);
@@ -135,6 +175,54 @@ export function SettingsDrawer({
       cancelled = true;
     };
   }, [open, settings.providerId, settings.customBaseUrl, hostPermissions]);
+
+  // Dialog initial focus, Escape-to-close, and Tab focus trapping
+  useEffect(() => {
+    if (!open) return;
+
+    if (initialFocusTarget === 'vault') {
+      vaultHeadingRef.current?.focus();
+    } else {
+      closeBtnRef.current?.focus();
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+        return;
+      }
+
+      if (event.key === 'Tab' && drawerRef.current) {
+        const focusables = Array.from(
+          drawerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+
+        if (!active || !drawerRef.current.contains(active)) {
+          event.preventDefault();
+          first?.focus();
+          return;
+        }
+        if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first?.focus();
+        }
+      }
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, initialFocusTarget, onClose]);
 
   if (!open) {
     return null;
@@ -160,27 +248,55 @@ export function SettingsDrawer({
     setModelInput(nextProfile.defaultModel);
     setBaseUrlInput('');
     setApiKeyInput('');
+    setReauthPending(null);
     await onUpdateSettings(nextSettings);
     showOk(`Switched provider to ${nextProfile.name}.`);
   };
 
   const handleSaveProviderConfig = async () => {
+    const trimmedKey = apiKeyInput.trim();
+    const trimmedUrl = baseUrlInput.trim();
+
     try {
-      const nextSettings = {
+      // Validate base URL strictly BEFORE persisting to storage.local (INV-004).
+      const cleanBaseUrl = validateCustomBaseUrl(
+        trimmedUrl,
+        trimmedKey || undefined,
+      );
+
+      const nextSettings: SidePanelUiSettings = {
         ...settings,
         model: modelInput.trim() || activeProfile.defaultModel,
-        customBaseUrl: baseUrlInput.trim(),
+        customBaseUrl: cleanBaseUrl,
       };
-      await onUpdateSettings(nextSettings);
+      await onUpdateSettings(nextSettings, {
+        apiKey: trimmedKey || undefined,
+      });
+      setBaseUrlInput(cleanBaseUrl);
 
-      if (apiKeyInput.trim().length > 0) {
-        await vaultStore.setCredential({
-          providerId: settings.providerId,
-          apiKey: apiKeyInput.trim(),
-          ...(baseUrlInput.trim() ? { baseUrl: baseUrlInput.trim() } : {}),
-        });
-        setApiKeyInput('');
-        await onRefreshVaultStatus();
+      if (trimmedKey.length > 0) {
+        try {
+          await vaultStore.setCredential({
+            providerId: settings.providerId,
+            apiKey: trimmedKey,
+            ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}),
+          });
+          setApiKeyInput('');
+          setReauthPending(null);
+          await onRefreshVaultStatus();
+        } catch (err) {
+          if (err instanceof VaultReauthRequiredError) {
+            setReauthPending({
+              action: 'save',
+              providerId: settings.providerId,
+              apiKey: trimmedKey,
+              baseUrl: cleanBaseUrl || undefined,
+            });
+            showError(err.message);
+            return;
+          }
+          throw err;
+        }
       }
       showOk('Provider configuration saved.');
     } catch (err) {
@@ -192,8 +308,52 @@ export function SettingsDrawer({
     try {
       await vaultStore.removeCredential(settings.providerId);
       setApiKeyInput('');
+      setReauthPending(null);
       await onRefreshVaultStatus();
       showOk(`Removed stored credential for ${activeProfile.name}.`);
+    } catch (err) {
+      if (err instanceof VaultReauthRequiredError) {
+        setReauthPending({
+          action: 'remove',
+          providerId: settings.providerId,
+        });
+        showError(err.message);
+        return;
+      }
+      showError(err);
+    }
+  };
+
+  const handleConfirmReauth = async () => {
+    if (!reauthPending) return;
+    if (!reauthPassphraseInput) {
+      showError('Enter your vault passphrase to persist credential changes.');
+      return;
+    }
+
+    try {
+      if (reauthPending.action === 'save' && reauthPending.apiKey) {
+        await vaultStore.setCredential(
+          {
+            providerId: reauthPending.providerId,
+            apiKey: reauthPending.apiKey,
+            ...(reauthPending.baseUrl
+              ? { baseUrl: reauthPending.baseUrl }
+              : {}),
+          },
+          { passphrase: reauthPassphraseInput },
+        );
+        setApiKeyInput('');
+        showOk('Provider credential encrypted and saved.');
+      } else if (reauthPending.action === 'remove') {
+        await vaultStore.removeCredential(reauthPending.providerId, {
+          passphrase: reauthPassphraseInput,
+        });
+        showOk(`Removed stored credential for ${activeProfile.name}.`);
+      }
+      setReauthPassphraseInput('');
+      setReauthPending(null);
+      await onRefreshVaultStatus();
     } catch (err) {
       showError(err);
     }
@@ -201,9 +361,12 @@ export function SettingsDrawer({
 
   const handleRequestProviderPerm = async () => {
     try {
+      const cleanUrl = baseUrlInput.trim()
+        ? validateCustomBaseUrl(baseUrlInput, apiKeyInput.trim() || undefined)
+        : undefined;
       const res = await hostPermissions.requestProviderPermission(
         settings.providerId,
-        baseUrlInput.trim() || undefined,
+        cleanUrl,
       );
       setHasProviderPerm(res.granted);
       await onRefreshPermissions();
@@ -225,18 +388,44 @@ export function SettingsDrawer({
         targetUrl,
       );
       setHasProviderPerm(permRes.granted);
+      await onRefreshPermissions();
+
+      if (!permRes.granted) {
+        const denyMsg =
+          permRes.error ??
+          'Localhost host permission was denied; Origin-strip DNR rule was not installed.';
+        setOllamaRuleResult({ ok: false, text: denyMsg });
+        showError(denyMsg);
+        return;
+      }
+
       const dnrRes =
         await hostPermissions.installOllamaOriginStripRule(targetUrl);
       if (dnrRes.applied) {
-        setOllamaRuleResult(
-          `DNR rule #${dnrRes.ruleId} active for ${dnrRes.urlFilter}.`,
-        );
+        setOllamaRuleResult({
+          ok: true,
+          text: `DNR rule #${dnrRes.ruleId} active for ${dnrRes.urlFilter}.`,
+        });
         showOk('Ollama localhost Origin-strip DNR rule installed.');
       } else {
-        setOllamaRuleResult(dnrRes.error ?? 'Could not install DNR rule.');
+        const failMsg = dnrRes.error ?? 'Could not install DNR rule.';
+        setOllamaRuleResult({ ok: false, text: failMsg });
+        showError(failMsg);
       }
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setOllamaRuleResult({ ok: false, text: msg });
       showError(err);
+    }
+  };
+
+  const handleCopyOllamaOrigins = async () => {
+    try {
+      await navigator.clipboard.writeText(OLLAMA_ORIGINS_CMD);
+      setCopiedOllama(true);
+      setTimeout(() => setCopiedOllama(false), 2000);
+    } catch {
+      showError('Clipboard write failed; copy the command manually.');
     }
   };
 
@@ -253,6 +442,7 @@ export function SettingsDrawer({
       await vaultStore.initializeVault(passphraseInput);
       setPassphraseInput('');
       setConfirmPassphraseInput('');
+      setReauthPending(null);
       await onRefreshVaultStatus();
       showOk('Encrypted vault initialized and unlocked.');
     } catch (err) {
@@ -264,6 +454,7 @@ export function SettingsDrawer({
     try {
       await vaultStore.unlock(passphraseInput);
       setPassphraseInput('');
+      setReauthPending(null);
       await onRefreshVaultStatus();
       showOk('Vault unlocked in session RAM.');
     } catch (err) {
@@ -274,6 +465,7 @@ export function SettingsDrawer({
   const handleLockVault = async () => {
     try {
       await vaultStore.lock();
+      setReauthPending(null);
       await onRefreshVaultStatus();
       showOk('Vault locked; session keys cleared.');
     } catch (err) {
@@ -303,17 +495,29 @@ export function SettingsDrawer({
           ...(passphraseInput ? { passphrase: passphraseInput } : {}),
         });
       } else {
-        if (!passphraseInput) {
+        const effectivePass =
+          vaultStatus?.mode !== 'vault' ? modePassphraseInput : passphraseInput;
+        if (!effectivePass) {
           showError('Enter a passphrase to enable encrypted vault mode.');
           return;
         }
+        if (
+          vaultStatus?.mode !== 'vault' &&
+          modePassphraseInput !== modeConfirmPassphraseInput
+        ) {
+          showError('Passphrases do not match.');
+          return;
+        }
         await vaultStore.setMode('vault', {
-          passphrase: passphraseInput,
+          passphrase: effectivePass,
           preserveCredentials: true,
         });
       }
       setPassphraseInput('');
       setConfirmPassphraseInput('');
+      setModePassphraseInput('');
+      setModeConfirmPassphraseInput('');
+      setReauthPending(null);
       await onRefreshVaultStatus();
       showOk(`Vault storage mode set to "${selectedVaultMode}".`);
     } catch (err) {
@@ -381,15 +585,22 @@ export function SettingsDrawer({
     }
   };
 
+  const showReturnToVaultInputs =
+    selectedVaultMode === 'vault' && vaultStatus?.mode !== 'vault';
+
   return (
-    <aside
+    <div
+      ref={drawerRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-drawer-title"
       className="settings-drawer"
-      aria-label="Settings and Vault"
       data-testid="settings-drawer"
     >
       <header className="drawer-header">
-        <h2>Settings &amp; Key Vault</h2>
+        <h2 id="settings-drawer-title">Settings &amp; Key Vault</h2>
         <button
+          ref={closeBtnRef}
           type="button"
           className="btn btn-secondary btn-sm"
           onClick={onClose}
@@ -402,7 +613,7 @@ export function SettingsDrawer({
       {feedback ? (
         <div
           className={`feedback-banner ${feedback.kind === 'ok' ? 'feedback-ok' : 'feedback-err'}`}
-          role="status"
+          role={feedback.kind === 'err' ? 'alert' : 'status'}
           data-testid="settings-feedback"
         >
           {feedback.text}
@@ -513,6 +724,7 @@ export function SettingsDrawer({
                 type="button"
                 className="btn btn-secondary btn-sm"
                 onClick={() => void handleRemoveKey()}
+                data-testid="remove-key-btn"
               >
                 Clear Key
               </button>
@@ -528,6 +740,53 @@ export function SettingsDrawer({
             ) : null}
           </div>
 
+          {reauthPending ? (
+            <form
+              className="vault-box"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleConfirmReauth();
+              }}
+              data-testid="vault-reauth-form"
+            >
+              <label className="field">
+                <span>
+                  Re-enter Vault Passphrase to Persist Credential Change
+                </span>
+                <input
+                  type="password"
+                  className="input"
+                  value={reauthPassphraseInput}
+                  onInput={(e) =>
+                    setReauthPassphraseInput(
+                      (e.target as HTMLInputElement).value,
+                    )
+                  }
+                  data-testid="vault-reauth-input"
+                />
+              </label>
+              <div className="btn-row">
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  data-testid="vault-reauth-submit"
+                >
+                  Confirm &amp; Persist
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setReauthPending(null);
+                    setReauthPassphraseInput('');
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          ) : null}
+
           {activeProfile.isLocal && settings.providerId !== 'mock' ? (
             <div className="ollama-helper" data-testid="ollama-helper">
               <div className="helper-title">Local Model Origin Helper</div>
@@ -536,16 +795,32 @@ export function SettingsDrawer({
                 and an Origin-stripping DNR rule (or <code>OLLAMA_ORIGINS</code>
                 ) are configured.
               </p>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => void handleInstallOllamaRule()}
-                data-testid="install-ollama-dnr-btn"
-              >
-                Enable Localhost Origin-Strip Rule
-              </button>
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void handleInstallOllamaRule()}
+                  data-testid="install-ollama-dnr-btn"
+                >
+                  Enable Localhost Origin-Strip Rule
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void handleCopyOllamaOrigins()}
+                  data-testid="copy-ollama-origins-btn"
+                >
+                  {copiedOllama ? 'Copied!' : 'Copy OLLAMA_ORIGINS'}
+                </button>
+              </div>
               {ollamaRuleResult ? (
-                <p className="helper-status">{ollamaRuleResult}</p>
+                <p
+                  className={`helper-status ${ollamaRuleResult.ok ? '' : 'helper-status-err'}`}
+                  role={ollamaRuleResult.ok ? 'status' : 'alert'}
+                  data-testid="ollama-rule-status"
+                >
+                  {ollamaRuleResult.text}
+                </p>
               ) : null}
               <pre className="code-block">
                 <code>{getOllamaOriginsHint()}</code>
@@ -581,7 +856,9 @@ export function SettingsDrawer({
         </section>
 
         <section className="drawer-card">
-          <h3>API Key Vault</h3>
+          <h3 ref={vaultHeadingRef} tabIndex={-1}>
+            API Key Vault
+          </h3>
           <div className="vault-status-row" data-testid="vault-status-summary">
             <span className="badge badge-neutral">
               Mode: {vaultStatus?.mode ?? 'vault'}
@@ -589,7 +866,11 @@ export function SettingsDrawer({
             <span
               className={`badge ${vaultStatus?.locked ? 'badge-warn' : 'badge-ok'}`}
             >
-              {vaultStatus?.locked ? 'Locked' : 'Unlocked'}
+              {vaultStatus?.mode === 'vault' && !vaultStatus.initialized
+                ? 'Uninitialized'
+                : vaultStatus?.locked
+                  ? 'Locked'
+                  : 'Unlocked'}
             </span>
             <span className="badge badge-neutral">
               Keys: {vaultStatus?.providerIds.length ?? 0}
@@ -597,7 +878,14 @@ export function SettingsDrawer({
           </div>
 
           {vaultStatus?.mode === 'vault' && !vaultStatus.initialized ? (
-            <div className="vault-box">
+            <form
+              className="vault-box"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleInitializeVault();
+              }}
+              data-testid="vault-init-form"
+            >
               <label className="field">
                 <span>Create Vault Passphrase</span>
                 <input
@@ -625,20 +913,26 @@ export function SettingsDrawer({
                 />
               </label>
               <button
-                type="button"
+                type="submit"
                 className="btn btn-primary btn-sm"
-                onClick={() => void handleInitializeVault()}
                 data-testid="vault-init-btn"
               >
                 Initialize Encrypted Vault
               </button>
-            </div>
+            </form>
           ) : null}
 
           {vaultStatus?.mode === 'vault' && vaultStatus.initialized ? (
             <div className="vault-box">
               {vaultStatus.locked ? (
-                <>
+                <form
+                  className="vault-form-stack"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleUnlockVault();
+                  }}
+                  data-testid="vault-unlock-form"
+                >
                   <label className="field">
                     <span>Unlock Passphrase</span>
                     <input
@@ -652,14 +946,13 @@ export function SettingsDrawer({
                     />
                   </label>
                   <button
-                    type="button"
+                    type="submit"
                     className="btn btn-primary btn-sm"
-                    onClick={() => void handleUnlockVault()}
                     data-testid="vault-unlock-btn"
                   >
                     Unlock Vault
                   </button>
-                </>
+                </form>
               ) : (
                 <button
                   type="button"
@@ -697,6 +990,37 @@ export function SettingsDrawer({
             </select>
           </label>
 
+          {showReturnToVaultInputs ? (
+            <div className="vault-box" data-testid="vault-return-box">
+              <label className="field">
+                <span>New Encrypted Vault Passphrase</span>
+                <input
+                  type="password"
+                  className="input"
+                  value={modePassphraseInput}
+                  onInput={(e) =>
+                    setModePassphraseInput((e.target as HTMLInputElement).value)
+                  }
+                  data-testid="vault-mode-passphrase-input"
+                />
+              </label>
+              <label className="field">
+                <span>Confirm New Vault Passphrase</span>
+                <input
+                  type="password"
+                  className="input"
+                  value={modeConfirmPassphraseInput}
+                  onInput={(e) =>
+                    setModeConfirmPassphraseInput(
+                      (e.target as HTMLInputElement).value,
+                    )
+                  }
+                  data-testid="vault-mode-passphrase-confirm"
+                />
+              </label>
+            </div>
+          ) : null}
+
           {selectedVaultMode === 'convenience' ? (
             <div className="warning-box">
               <label className="checkbox-row">
@@ -706,6 +1030,7 @@ export function SettingsDrawer({
                   onChange={(e) =>
                     setConvenienceOptIn((e.target as HTMLInputElement).checked)
                   }
+                  data-testid="vault-convenience-optin"
                 />
                 <span>
                   I understand API keys will be stored unencrypted in extension
@@ -722,6 +1047,7 @@ export function SettingsDrawer({
                         (e.target as HTMLInputElement).checked,
                       )
                     }
+                    data-testid="vault-unrestricted-optin"
                   />
                   <span>
                     Browser lacks TRUSTED_CONTEXTS isolation on local storage;
@@ -849,6 +1175,6 @@ export function SettingsDrawer({
           </div>
         </section>
       </div>
-    </aside>
+    </div>
   );
 }

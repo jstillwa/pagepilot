@@ -27,7 +27,12 @@ import {
 import { HostPermissionManager } from '../../src/permissions/host-permissions';
 import { getProviderProfile } from '../../src/providers/registry';
 import { evaluateDomainPolicy } from '../../src/safety/domain-policy';
+import { redactText, redactUrl } from '../../src/safety/redactor';
 import {
+  VAULT_CIPHERTEXT_KEY,
+  VAULT_CONVENIENCE_KEY,
+  VAULT_META_KEY,
+  VAULT_SESSION_KEY,
   VaultLockedError,
   type VaultStatus,
   VaultStore,
@@ -96,6 +101,13 @@ export interface AppProps {
   initialDisclosureAccepted?: boolean;
 }
 
+const VAULT_STORAGE_KEYS = new Set([
+  VAULT_SESSION_KEY,
+  VAULT_META_KEY,
+  VAULT_CIPHERTEXT_KEY,
+  VAULT_CONVENIENCE_KEY,
+]);
+
 function isExtensionUrl(url: string | undefined): boolean {
   if (!url) return false;
   return (
@@ -139,6 +151,31 @@ function createItemId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function finalizeStaleTranscriptItems(
+  items: TranscriptItem[],
+  cancelReason: string,
+): TranscriptItem[] {
+  const result: TranscriptItem[] = [];
+  for (const item of items) {
+    if (item.kind === 'tool_pending') {
+      continue;
+    }
+    if (item.kind === 'assistant') {
+      result.push({ ...item, streaming: false });
+      continue;
+    }
+    if (item.kind === 'hitl' && item.resolution === undefined) {
+      result.push({
+        ...item,
+        resolution: { approved: false, reason: cancelReason },
+      });
+      continue;
+    }
+    result.push(item);
+  }
+  return result;
+}
+
 export function App({
   orchestrator: injectedOrchestrator,
   vaultStore: injectedVaultStore,
@@ -176,6 +213,9 @@ export function App({
 
   const [mode, setMode] = useState<AgentMode>('read');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsFocusTarget, setSettingsFocusTarget] = useState<
+    'settings' | 'vault'
+  >('settings');
   const [settings, setSettings] =
     useState<SidePanelUiSettings>(getDefaultUiSettings);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
@@ -196,6 +236,8 @@ export function App({
   >(undefined);
 
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const panelShellRef = useRef<HTMLDivElement | null>(null);
+  const settingsTriggerRef = useRef<HTMLElement | null>(null);
   const activeTabIdRef = useRef<number | null>(null);
   activeTabIdRef.current = activeTab?.id ?? null;
   const stopRequestedRef = useRef(false);
@@ -348,7 +390,7 @@ export function App({
     resolveActiveTab,
   ]);
 
-  // React to browser.tabs.onActivated / onUpdated / onRemoved & permissions.onRemoved
+  // React to browser.tabs, permissions.onRemoved, and storage.onChanged (auto-lock sync)
   useEffect(() => {
     const onActivated = (activeInfo: Browser.tabs.OnActivatedInfo) => {
       void browser.tabs
@@ -378,6 +420,17 @@ export function App({
       }
     };
 
+    const onStorageChanged = (
+      changes: Record<string, Browser.storage.StorageChange>,
+    ) => {
+      for (const key of Object.keys(changes)) {
+        if (VAULT_STORAGE_KEYS.has(key)) {
+          void refreshVaultStatus();
+          break;
+        }
+      }
+    };
+
     try {
       browser.tabs?.onActivated?.addListener(onActivated);
     } catch {
@@ -392,6 +445,11 @@ export function App({
       browser.tabs?.onRemoved?.addListener(onRemoved);
     } catch {
       // Ignore in test environments where tabs.onRemoved is not mocked.
+    }
+    try {
+      browser.storage?.onChanged?.addListener(onStorageChanged);
+    } catch {
+      // Ignore in test environments where storage.onChanged is not mocked.
     }
 
     let disposePermListener: () => void = () => {};
@@ -423,6 +481,11 @@ export function App({
         // Ignore cleanup errors when unmocked.
       }
       try {
+        browser.storage?.onChanged?.removeListener(onStorageChanged);
+      } catch {
+        // Ignore cleanup errors when unmocked.
+      }
+      try {
         disposePermListener();
       } catch {
         // Ignore cleanup errors when unmocked.
@@ -433,7 +496,23 @@ export function App({
     resolveActiveTab,
     hostPermissions,
     refreshGlobalPermissions,
+    refreshVaultStatus,
   ]);
+
+  // Keep underlying panel shell inert while Settings dialog is open
+  useEffect(() => {
+    const shell = panelShellRef.current as
+      | (HTMLDivElement & { inert: boolean })
+      | null;
+    if (!shell) return;
+    shell.inert = settingsOpen;
+    if (settingsOpen) {
+      shell.setAttribute('inert', '');
+      void refreshVaultStatus();
+    } else {
+      shell.removeAttribute('inert');
+    }
+  }, [settingsOpen, refreshVaultStatus]);
 
   // Subscribe to AgentOrchestrator events
   useEffect(() => {
@@ -557,8 +636,8 @@ export function App({
                 kind: 'notice',
                 id: createItemId('toctou'),
                 tone: 'err',
-                text: `Safety Abort (TOCTOU): ${event.reason}`,
-                detail: event.changes.join('; '),
+                text: `Safety Abort (TOCTOU): ${redactText(event.reason)}`,
+                detail: redactText(event.changes.join('; ')),
               },
             ];
 
@@ -569,7 +648,7 @@ export function App({
                 kind: 'notice',
                 id: createItemId('breaker'),
                 tone: 'warn',
-                text: event.detail,
+                text: redactText(event.detail),
               },
             ];
 
@@ -580,7 +659,7 @@ export function App({
                 kind: 'notice',
                 id: createItemId('dnr'),
                 tone: 'warn',
-                text: `Navigation blocked by domain policy: ${event.event.url}`,
+                text: `Navigation blocked by domain policy: ${redactUrl(event.event.url)}`,
               },
             ];
 
@@ -597,30 +676,33 @@ export function App({
             );
 
           case 'run_aborted': {
-            const finalized = prev.map((item) =>
-              item.kind === 'assistant' ? { ...item, streaming: false } : item,
+            const finalized = finalizeStaleTranscriptItems(
+              prev,
+              'Cancelled (run stopped).',
             );
             finalized.push({
               kind: 'notice',
               id: createItemId('abort'),
               tone: 'warn',
-              text: `Run stopped (${event.stopReason}): ${event.detail}`,
+              text: `Run stopped (${event.stopReason}): ${redactText(event.detail)}`,
             });
             return finalized;
           }
 
           case 'run_error': {
-            const finalized = prev.map((item) =>
-              item.kind === 'assistant' ? { ...item, streaming: false } : item,
+            const finalized = finalizeStaleTranscriptItems(
+              prev,
+              'Cancelled (run error).',
             );
+            const safeError = redactText(event.error);
             const showOllamaHint =
-              /403|access denied/i.test(event.error) &&
+              /403|access denied/i.test(safeError) &&
               getProviderProfile(settings.providerId).isLocal;
             finalized.push({
               kind: 'notice',
               id: createItemId('err'),
               tone: 'err',
-              text: event.error,
+              text: safeError,
               ...(showOllamaHint
                 ? { detail: OLLAMA_403_REMEDIATION_HINT }
                 : {}),
@@ -638,7 +720,12 @@ export function App({
   }, [orchestrator, settings.providerId]);
 
   useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
+    const prefersReducedMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    transcriptEndRef.current?.scrollIntoView?.({
+      behavior: prefersReducedMotion ? 'auto' : 'smooth',
+    });
   }, [transcript.length]);
 
   const domainDecision = useMemo(() => {
@@ -658,6 +745,26 @@ export function App({
       setDisclosureBusy(false);
     }
   };
+
+  const handleOpenSettings = (
+    target: 'settings' | 'vault',
+    triggerEl: HTMLElement | null,
+  ) => {
+    settingsTriggerRef.current =
+      triggerEl ?? (document.activeElement as HTMLElement | null);
+    setSettingsFocusTarget(target);
+    setSettingsOpen(true);
+  };
+
+  const handleCloseSettings = useCallback(() => {
+    setSettingsOpen(false);
+    const trigger = settingsTriggerRef.current;
+    if (trigger && typeof trigger.focus === 'function') {
+      queueMicrotask(() => {
+        trigger.focus();
+      });
+    }
+  }, []);
 
   const handleModeChange = async (nextMode: AgentMode) => {
     setMode(nextMode);
@@ -753,7 +860,9 @@ export function App({
         ...(effectiveMockScript ? { mockScript: effectiveMockScript } : {}),
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = redactText(
+        err instanceof Error ? err.message : String(err),
+      );
       let detail: string | undefined;
       if (
         err instanceof VaultLockedError ||
@@ -763,10 +872,12 @@ export function App({
         detail =
           'Open Settings & Key Vault to configure or unlock credentials.';
       } else if (err instanceof AgentDomainBlockedError) {
-        detail = err.decision.detail;
+        detail = err.decision.detail
+          ? redactText(err.decision.detail)
+          : undefined;
       }
       setTranscript((prev) => [
-        ...prev,
+        ...finalizeStaleTranscriptItems(prev, 'Cancelled (run error).'),
         {
           kind: 'notice',
           id: createItemId('err'),
@@ -776,16 +887,23 @@ export function App({
         },
       ]);
     } finally {
+      stopRequestedRef.current = false;
       setIsRunning(false);
     }
   };
 
   const handleResumeCheckpoint = async () => {
     if (!resumableCheckpoint || isRunning) return;
+    stopRequestedRef.current = false;
     setIsRunning(true);
     const cp = resumableCheckpoint;
     setResumableCheckpoint(null);
     try {
+      const effectiveMockScript =
+        settings.providerId === 'mock'
+          ? ((await loadMockScriptOverride()) ?? mockScriptOverride)
+          : undefined;
+
       await orchestrator.resume({
         sessionId: cp.sessionId,
         mode,
@@ -794,11 +912,14 @@ export function App({
         customBaseUrl: settings.customBaseUrl || undefined,
         domainPolicy: settings.domainPolicy,
         maxTurns: settings.maxTurns,
+        ...(effectiveMockScript ? { mockScript: effectiveMockScript } : {}),
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = redactText(
+        err instanceof Error ? err.message : String(err),
+      );
       setTranscript((prev) => [
-        ...prev,
+        ...finalizeStaleTranscriptItems(prev, 'Cancelled (resume error).'),
         {
           kind: 'notice',
           id: createItemId('err'),
@@ -807,6 +928,7 @@ export function App({
         },
       ]);
     } finally {
+      stopRequestedRef.current = false;
       setIsRunning(false);
     }
   };
@@ -830,6 +952,7 @@ export function App({
   const tabHost = activeTab
     ? formatTabHost(activeTab.url, activeTab.title)
     : 'No active tab';
+  const safeTabTitleAttr = activeTab?.url ? redactUrl(activeTab.url) : tabHost;
 
   const vaultLabel = !vaultStatus
     ? 'Vault'
@@ -837,330 +960,366 @@ export function App({
       ? 'Unencrypted'
       : vaultStatus.mode === 'session'
         ? 'Session RAM'
-        : vaultStatus.locked
-          ? 'Locked'
-          : 'Unlocked';
+        : !vaultStatus.initialized
+          ? 'Setup Vault'
+          : vaultStatus.locked
+            ? 'Locked'
+            : 'Unlocked';
 
   return (
     <main className="panel-root">
-      <header className="top-bar">
-        <div className="top-bar-row">
-          <h1 className="brand-title">BYOK Browser Agent (Alpha)</h1>
-          <div className="top-bar-actions">
-            {isRunning ? (
-              <button
-                type="button"
-                className="btn btn-danger btn-sm"
-                onClick={handleStopRun}
-                data-testid="stop-run-btn"
-              >
-                Stop
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => setSettingsOpen(true)}
-              data-testid="vault-status-btn"
-              title="Open Vault & Provider Settings"
-            >
-              {vaultLabel}
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => setSettingsOpen(true)}
-              data-testid="open-settings-btn"
-            >
-              Settings
-            </button>
-          </div>
-        </div>
-
-        <div className="top-bar-row">
-          <fieldset
-            className="mode-toggle"
-            aria-label="Execution Mode"
-            data-testid="mode-toggle"
-          >
-            <button
-              type="button"
-              aria-pressed={mode === 'read'}
-              className={`mode-btn ${mode === 'read' ? 'mode-btn-active' : ''}`}
-              onClick={() => void handleModeChange('read')}
-              data-testid="mode-read-btn"
-            >
-              Read
-            </button>
-            <button
-              type="button"
-              aria-pressed={mode === 'act'}
-              className={`mode-btn ${mode === 'act' ? 'mode-btn-act-active' : ''}`}
-              onClick={() => void handleModeChange('act')}
-              data-testid="mode-act-btn"
-            >
-              Act
-            </button>
-          </fieldset>
-
-          <div className="tab-pill-group">
-            <span
-              className="tab-pill"
-              title={activeTab?.url || tabHost}
-              data-testid="active-tab-pill"
-            >
-              {tabHost}
-            </span>
-            {activeTab?.incognito ? (
-              <span
-                className="badge badge-warn"
-                data-testid="incognito-badge"
-                title="Private browsing: checkpoints and history are suppressed."
-              >
-                Private
-              </span>
-            ) : null}
-            {activeTab && isHttpUrl(activeTab.url) ? (
-              domainDecision && !domainDecision.allowed ? (
-                <span
-                  className="badge badge-danger"
-                  data-testid="domain-blocked-badge"
-                >
-                  Blocked
-                </span>
-              ) : hasSitePermission ? (
-                <span
-                  className="badge badge-ok"
-                  data-testid="site-access-granted"
-                >
-                  Site OK
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-warn btn-xs"
-                  onClick={() => void handleRequestSitePermission()}
-                  data-testid="grant-site-access-btn"
-                >
-                  Grant site access
-                </button>
-              )
-            ) : activeTab ? (
-              <span
-                className="badge badge-danger"
-                data-testid="restricted-surface-badge"
-              >
-                Restricted
-              </span>
-            ) : null}
-          </div>
-        </div>
-      </header>
-
-      {permissionNotice ? (
-        <div
-          className="banner banner-warn"
-          role="status"
-          data-testid="permission-notice"
-        >
-          <span>{permissionNotice}</span>
-          <button
-            type="button"
-            className="btn-link"
-            onClick={() => setPermissionNotice(null)}
-          >
-            Dismiss
-          </button>
-        </div>
-      ) : null}
-
-      {resumableCheckpoint && !isRunning ? (
-        <div className="banner banner-info" data-testid="resume-banner">
-          <span>
-            Interrupted run: <strong>{resumableCheckpoint.goal}</strong>
-          </span>
-          <div className="btn-row">
-            <button
-              type="button"
-              className="btn btn-primary btn-xs"
-              onClick={() => void handleResumeCheckpoint()}
-              data-testid="resume-session-btn"
-            >
-              Resume
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary btn-xs"
-              onClick={() => {
-                void sessionStore.deleteCheckpoint(
-                  resumableCheckpoint.sessionId,
-                );
-                setResumableCheckpoint(null);
-              }}
-            >
-              Discard
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      <section
-        className="transcript-stream"
-        aria-label="Agent Transcript"
-        data-testid="transcript-stream"
+      <div
+        ref={panelShellRef}
+        className="panel-shell"
+        data-testid="panel-shell"
       >
-        {transcript.length === 0 ? (
-          <div className="empty-state">
-            <p className="empty-title">
-              Ready on <strong>{activeProfile.name}</strong> ({settings.model})
-            </p>
-            <p className="empty-sub">
-              Currently in <code>{mode}</code> mode. Ask a question to inspect
-              this page, or switch to <code>Act</code> to interact with form
-              controls.
-            </p>
-          </div>
-        ) : null}
-
-        {transcript.map((item) => {
-          if (item.kind === 'user') {
-            return (
-              <div key={item.id} className="msg msg-user">
-                <div className="msg-label">You</div>
-                <div className="msg-body">{item.text}</div>
-              </div>
-            );
-          }
-
-          if (item.kind === 'assistant') {
-            return (
-              <div
-                key={item.id}
-                className="msg msg-assistant"
-                data-testid="assistant-message"
-              >
-                <div className="msg-label">
-                  Agent {item.streaming ? '(streaming...)' : ''}
-                </div>
-                {item.reasoning ? (
-                  <details className="reasoning-block">
-                    <summary>Reasoning</summary>
-                    <pre className="reasoning-text">{item.reasoning}</pre>
-                  </details>
-                ) : null}
-                <SafeMarkdown text={item.text} />
-              </div>
-            );
-          }
-
-          if (item.kind === 'tool_pending') {
-            return (
-              <div
-                key={item.id}
-                className="tool-pending"
-                data-testid={`pending-${item.tool}`}
-              >
-                Running <code>{item.tool}</code>...
-              </div>
-            );
-          }
-
-          if (item.kind === 'receipt') {
-            return <ActionReceiptCard key={item.id} receipt={item.receipt} />;
-          }
-
-          if (item.kind === 'hitl') {
-            return (
-              <HitlCard
-                key={item.id}
-                request={item.request}
-                resolution={item.resolution}
-                onResolve={handleHitlResolve}
-              />
-            );
-          }
-
-          return (
-            <div
-              key={item.id}
-              className={`notice notice-${item.tone}`}
-              role="status"
-              data-testid={`notice-${item.tone}`}
-            >
-              <div>{item.text}</div>
-              {item.detail ? (
-                <pre className="notice-detail">{item.detail}</pre>
-              ) : null}
-            </div>
-          );
-        })}
-
-        <div ref={transcriptEndRef} />
-      </section>
-
-      <footer className="composer-footer">
-        <form
-          className="composer-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void handleStartRun();
-          }}
-        >
-          <textarea
-            className="input composer-input"
-            rows={2}
-            placeholder={
-              mode === 'read'
-                ? 'Ask about this page (Read-only mode)...'
-                : 'Describe task to execute on this page (Act mode)...'
-            }
-            value={goalInput}
-            onInput={(e) =>
-              setGoalInput((e.target as HTMLTextAreaElement).value)
-            }
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleStartRun();
-              }
-            }}
-            disabled={isRunning}
-            data-testid="goal-input"
-          />
-          <div className="composer-controls">
-            <span className="provider-chip">
-              {activeProfile.name} · {settings.model}
-            </span>
-            <div className="btn-row">
+        <header className="top-bar">
+          <div className="top-bar-row">
+            <h1 className="brand-title">BYOK Browser Agent (Alpha)</h1>
+            <div className="top-bar-actions">
               {isRunning ? (
                 <button
                   type="button"
                   className="btn btn-danger btn-sm"
                   onClick={handleStopRun}
+                  data-testid="stop-run-btn"
                 >
                   Stop
                 </button>
-              ) : (
-                <button
-                  type="submit"
-                  className="btn btn-primary btn-sm"
-                  disabled={goalInput.trim().length === 0}
-                  data-testid="run-goal-btn"
-                >
-                  Run
-                </button>
-              )}
+              ) : null}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                aria-label={`Key Vault: ${vaultLabel} — Open vault settings`}
+                onClick={(e) =>
+                  handleOpenSettings('vault', e.currentTarget as HTMLElement)
+                }
+                data-testid="vault-status-btn"
+                title="Open Vault & Provider Settings"
+              >
+                {vaultLabel}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={(e) =>
+                  handleOpenSettings('settings', e.currentTarget as HTMLElement)
+                }
+                data-testid="open-settings-btn"
+              >
+                Settings
+              </button>
             </div>
           </div>
-        </form>
-      </footer>
+
+          <div className="top-bar-row">
+            <fieldset
+              className="mode-toggle"
+              aria-label="Execution Mode"
+              data-testid="mode-toggle"
+            >
+              <button
+                type="button"
+                aria-pressed={mode === 'read'}
+                className={`mode-btn ${mode === 'read' ? 'mode-btn-active' : ''}`}
+                onClick={() => void handleModeChange('read')}
+                data-testid="mode-read-btn"
+              >
+                Read
+              </button>
+              <button
+                type="button"
+                aria-pressed={mode === 'act'}
+                className={`mode-btn ${mode === 'act' ? 'mode-btn-act-active' : ''}`}
+                onClick={() => void handleModeChange('act')}
+                data-testid="mode-act-btn"
+              >
+                Act
+              </button>
+            </fieldset>
+
+            <div className="tab-pill-group">
+              <span
+                className="tab-pill"
+                title={safeTabTitleAttr}
+                data-testid="active-tab-pill"
+              >
+                {tabHost}
+              </span>
+              {activeTab?.incognito ? (
+                <span
+                  className="badge badge-warn"
+                  data-testid="incognito-badge"
+                  title="Private browsing: checkpoints and history are suppressed."
+                >
+                  Private
+                </span>
+              ) : null}
+              {activeTab && isHttpUrl(activeTab.url) ? (
+                domainDecision && !domainDecision.allowed ? (
+                  <span
+                    className="badge badge-danger"
+                    data-testid="domain-blocked-badge"
+                  >
+                    Blocked
+                  </span>
+                ) : hasSitePermission ? (
+                  <span
+                    className="badge badge-ok"
+                    data-testid="site-access-granted"
+                  >
+                    Site OK
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-warn btn-xs"
+                    onClick={() => void handleRequestSitePermission()}
+                    data-testid="grant-site-access-btn"
+                  >
+                    Grant site access
+                  </button>
+                )
+              ) : activeTab ? (
+                <span
+                  className="badge badge-danger"
+                  data-testid="restricted-surface-badge"
+                >
+                  Restricted
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </header>
+
+        {permissionNotice ? (
+          <div
+            className="banner banner-warn"
+            role="alert"
+            data-testid="permission-notice"
+          >
+            <span>{permissionNotice}</span>
+            <button
+              type="button"
+              className="btn-link"
+              onClick={() => setPermissionNotice(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        ) : null}
+
+        {resumableCheckpoint && !isRunning ? (
+          <div className="banner banner-info" data-testid="resume-banner">
+            <span>
+              Interrupted ({resumableCheckpoint.mode} mode):{' '}
+              <strong>{resumableCheckpoint.goal}</strong>
+            </span>
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn btn-primary btn-xs"
+                onClick={() => void handleResumeCheckpoint()}
+                data-testid="resume-session-btn"
+              >
+                Resume
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                onClick={() => {
+                  void sessionStore.deleteCheckpoint(
+                    resumableCheckpoint.sessionId,
+                  );
+                  setResumableCheckpoint(null);
+                }}
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        <section
+          className="transcript-stream"
+          aria-labelledby="transcript-heading"
+          data-testid="transcript-stream"
+        >
+          <h2 id="transcript-heading" className="sr-only">
+            Agent Transcript
+          </h2>
+
+          {transcript.length === 0 ? (
+            <div className="empty-state">
+              <p className="empty-title">
+                Ready on <strong>{activeProfile.name}</strong> ({settings.model}
+                )
+              </p>
+              <p className="empty-sub">
+                Currently in <code>{mode}</code> mode. Ask a question to inspect
+                this page, or switch to <code>Act</code> to interact with form
+                controls.
+              </p>
+            </div>
+          ) : null}
+
+          {transcript.map((item) => {
+            if (item.kind === 'user') {
+              return (
+                <div key={item.id} className="msg msg-user">
+                  <div className="msg-label">You</div>
+                  <div className="msg-body">{item.text}</div>
+                </div>
+              );
+            }
+
+            if (item.kind === 'assistant') {
+              return (
+                <div
+                  key={item.id}
+                  className="msg msg-assistant"
+                  data-testid="assistant-message"
+                >
+                  <div className="msg-label">
+                    Agent {item.streaming ? '(streaming...)' : ''}
+                  </div>
+                  {item.reasoning ? (
+                    <details className="reasoning-block">
+                      <summary>Reasoning</summary>
+                      <pre className="reasoning-text">{item.reasoning}</pre>
+                    </details>
+                  ) : null}
+                  <SafeMarkdown text={item.text} />
+                </div>
+              );
+            }
+
+            if (item.kind === 'tool_pending') {
+              return (
+                <div
+                  key={item.id}
+                  className="tool-pending"
+                  data-testid={`pending-${item.tool}`}
+                >
+                  Running <code>{item.tool}</code>...
+                </div>
+              );
+            }
+
+            if (item.kind === 'receipt') {
+              return <ActionReceiptCard key={item.id} receipt={item.receipt} />;
+            }
+
+            if (item.kind === 'hitl') {
+              return (
+                <HitlCard
+                  key={item.id}
+                  request={item.request}
+                  resolution={item.resolution}
+                  onResolve={handleHitlResolve}
+                />
+              );
+            }
+
+            return (
+              <div
+                key={item.id}
+                className={`notice notice-${item.tone}`}
+                role={item.tone === 'err' ? 'alert' : 'status'}
+                data-testid={`notice-${item.tone}`}
+              >
+                <div>{item.text}</div>
+                {item.detail ? (
+                  <pre className="notice-detail">{item.detail}</pre>
+                ) : null}
+              </div>
+            );
+          })}
+
+          <div ref={transcriptEndRef} />
+        </section>
+
+        <footer
+          className={`composer-footer ${mode === 'act' ? 'composer-act' : 'composer-read'}`}
+          data-testid="composer-footer"
+        >
+          <form
+            className="composer-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleStartRun();
+            }}
+          >
+            <textarea
+              className="input composer-input"
+              rows={2}
+              aria-label={
+                mode === 'read'
+                  ? 'Ask about this page in Read-only mode'
+                  : 'Describe browser action task in Act mode'
+              }
+              placeholder={
+                mode === 'read'
+                  ? 'Ask about this page (Read-only mode)...'
+                  : 'Describe task to execute on this page (Act mode)...'
+              }
+              value={goalInput}
+              onInput={(e) =>
+                setGoalInput((e.target as HTMLTextAreaElement).value)
+              }
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                  e.preventDefault();
+                  void handleStartRun();
+                }
+              }}
+              disabled={isRunning}
+              data-testid="goal-input"
+            />
+            <div className="composer-controls">
+              <div className="composer-meta">
+                <span
+                  className={`badge ${mode === 'act' ? 'badge-act' : 'badge-info'}`}
+                  data-testid="composer-mode-badge"
+                >
+                  {mode === 'act' ? 'Act Armed' : 'Read-Only'}
+                </span>
+                <span className="provider-chip">
+                  {activeProfile.name} · {settings.model}
+                </span>
+              </div>
+              <div className="btn-row">
+                {isRunning ? (
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={handleStopRun}
+                  >
+                    Stop
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    className={`btn btn-sm ${mode === 'act' ? 'btn-act' : 'btn-primary'}`}
+                    disabled={goalInput.trim().length === 0}
+                    data-testid="run-goal-btn"
+                  >
+                    {mode === 'act' ? 'Run (Act)' : 'Ask (Read)'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </form>
+        </footer>
+      </div>
 
       <SettingsDrawer
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        initialFocusTarget={settingsFocusTarget}
+        onClose={handleCloseSettings}
         settings={settings}
-        onUpdateSettings={async (next) => {
-          const saved = await saveUiSettings(next);
+        onUpdateSettings={async (next, opts) => {
+          const saved = await saveUiSettings(next, undefined, opts);
           setSettings(saved);
         }}
         vaultStore={vaultStore}
