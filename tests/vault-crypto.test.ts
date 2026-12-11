@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  createEncryptedVault,
   decryptVaultJson,
   decryptVaultText,
   decryptWithKey,
@@ -9,8 +10,10 @@ import {
   encryptWithKey,
   generateSalt,
   IV_BYTES,
+  openEncryptedVault,
   PBKDF2_ITERATIONS,
   SALT_BYTES,
+  sealEncryptedVault,
   VAULT_CIPHER,
   VAULT_ENVELOPE_VERSION,
   VAULT_KDF,
@@ -148,5 +151,29 @@ describe('WS-2 WebCrypto vault crypto (INV-004)', () => {
     await expect(
       decryptVaultJson(envelope, 'json-check-pass'),
     ).rejects.toBeInstanceOf(VaultCorruptError);
+  });
+
+  it('supports VaultKeyContext lifecycle via createEncryptedVault, openEncryptedVault, and sealEncryptedVault', async () => {
+    const initial = { credentials: { openai: { apiKey: 'sk-first' } } };
+    const { envelope, keyContext } = await createEncryptedVault(
+      initial,
+      'ctx-pass',
+    );
+    expect(keyContext.iterations).toBe(PBKDF2_ITERATIONS);
+    expect(keyContext.salt.byteLength).toBe(SALT_BYTES);
+
+    const opened = await openEncryptedVault<typeof initial>(
+      envelope,
+      'ctx-pass',
+    );
+    expect(opened.data).toEqual(initial);
+
+    const updated = { credentials: { openai: { apiKey: 'sk-second' } } };
+    const resealed = await sealEncryptedVault(updated, opened.keyContext);
+    const reopened = await openEncryptedVault<typeof updated>(
+      resealed,
+      'ctx-pass',
+    );
+    expect(reopened.data).toEqual(updated);
   });
 });

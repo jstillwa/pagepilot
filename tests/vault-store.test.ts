@@ -647,6 +647,224 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
     expect(JSON.stringify(localDump)).not.toContain('AIza-queued-blocked');
   });
 
+  it('does not leak plaintext into storage.session when locked-vault setMode(convenience) fails preflight', async () => {
+    vi.spyOn(fakeBrowser.storage.local, 'setAccessLevel').mockRejectedValue(
+      new Error('TRUSTED_CONTEXTS rejected'),
+    );
+
+    const store = new VaultStore();
+    await store.initializeVault('locked-leak-pass');
+    await store.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'sk-never-leak-to-session',
+    });
+    await store.lock();
+
+    const beforeCiphertext =
+      await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+
+    await expect(
+      store.setMode('convenience', {
+        explicitOptIn: true,
+        preserveCredentials: true,
+        passphrase: 'locked-leak-pass',
+      }),
+    ).rejects.toBeInstanceOf(VaultLocalAccessLevelError);
+
+    const sessionDump = await fakeBrowser.storage.session.get(null);
+    expect(sessionDump[VAULT_SESSION_KEY]).toBeUndefined();
+    expect(JSON.stringify(sessionDump)).not.toContain(
+      'sk-never-leak-to-session',
+    );
+
+    const localDump = await fakeBrowser.storage.local.get(null);
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeUndefined();
+    expect(localDump[VAULT_CIPHERTEXT_KEY]).toEqual(
+      beforeCiphertext[VAULT_CIPHERTEXT_KEY],
+    );
+    expect(localDump[VAULT_META_KEY]).toMatchObject({ mode: 'vault' });
+
+    const status = await store.getStatus();
+    expect(status.locked).toBe(true);
+  });
+
+  it('rolls back storage.session when local.set fails during locked vault -> session or locked vault -> vault', async () => {
+    const store = new VaultStore();
+    await store.initializeVault('locked-rollback-pass');
+    await store.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'sk-must-not-remain-in-session',
+    });
+    await store.lock();
+
+    const beforeCiphertext =
+      await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+
+    const originalSet = fakeBrowser.storage.local.set.bind(
+      fakeBrowser.storage.local,
+    );
+    const localSetSpy = vi
+      .spyOn(fakeBrowser.storage.local, 'set')
+      .mockImplementation(async (items) => {
+        if (Object.hasOwn(items, VAULT_META_KEY)) {
+          throw new Error('local.set failed');
+        }
+        return originalSet(items);
+      });
+
+    await expect(
+      store.setMode('session', {
+        preserveCredentials: true,
+        passphrase: 'locked-rollback-pass',
+      }),
+    ).rejects.toThrow('local.set failed');
+
+    expect((await store.getStatus()).locked).toBe(true);
+    let sessionDump = await fakeBrowser.storage.session.get(null);
+    expect(sessionDump[VAULT_SESSION_KEY]).toBeUndefined();
+    expect(JSON.stringify(sessionDump)).not.toContain(
+      'sk-must-not-remain-in-session',
+    );
+
+    await expect(
+      store.setMode('vault', {
+        preserveCredentials: true,
+        passphrase: 'locked-rollback-pass',
+      }),
+    ).rejects.toThrow('local.set failed');
+
+    expect((await store.getStatus()).locked).toBe(true);
+    sessionDump = await fakeBrowser.storage.session.get(null);
+    expect(sessionDump[VAULT_SESSION_KEY]).toBeUndefined();
+    expect(JSON.stringify(sessionDump)).not.toContain(
+      'sk-must-not-remain-in-session',
+    );
+
+    localSetSpy.mockRestore();
+
+    const afterLocal = await fakeBrowser.storage.local.get([
+      VAULT_CIPHERTEXT_KEY,
+      VAULT_META_KEY,
+    ]);
+    expect(afterLocal[VAULT_CIPHERTEXT_KEY]).toEqual(
+      beforeCiphertext[VAULT_CIPHERTEXT_KEY],
+    );
+    expect(afterLocal[VAULT_META_KEY]).toMatchObject({ mode: 'vault' });
+  });
+
+  it('never touches storage.session on failed locked vault -> vault and handles session.remove double-faults on locked vault -> session', async () => {
+    const store = new VaultStore();
+    await store.initializeVault('double-fault-pass');
+    await store.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'sk-double-fault-secret',
+    });
+    await store.lock();
+
+    const originalLocalSet = fakeBrowser.storage.local.set.bind(
+      fakeBrowser.storage.local,
+    );
+    const localSetSpy = vi
+      .spyOn(fakeBrowser.storage.local, 'set')
+      .mockImplementation(async (items) => {
+        if (Object.hasOwn(items, VAULT_META_KEY)) {
+          throw new Error('local.set failed');
+        }
+        return originalLocalSet(items);
+      });
+    const sessionRemoveSpy = vi
+      .spyOn(fakeBrowser.storage.session, 'remove')
+      .mockRejectedValue(new Error('session.remove failed'));
+    const sessionSetSpy = vi.spyOn(fakeBrowser.storage.session, 'set');
+
+    // 1. Locked vault -> vault with simultaneous local.set + session.remove failure never touches session
+    await expect(
+      store.setMode('vault', {
+        preserveCredentials: true,
+        passphrase: 'double-fault-pass',
+      }),
+    ).rejects.toThrow('local.set failed');
+    expect(sessionSetSpy).not.toHaveBeenCalled();
+    expect((await store.getStatus()).locked).toBe(true);
+    expect(
+      (await fakeBrowser.storage.session.get(null))[VAULT_SESSION_KEY],
+    ).toBeUndefined();
+
+    // 2. Locked vault -> session with local.set + session.remove failing falls back to null-wipe keeping locked=true
+    await expect(
+      store.setMode('session', {
+        preserveCredentials: true,
+        passphrase: 'double-fault-pass',
+      }),
+    ).rejects.toThrow('local.set failed');
+    expect((await store.getStatus()).locked).toBe(true);
+    expect(sessionSetSpy).toHaveBeenCalledWith({ [VAULT_SESSION_KEY]: null });
+    const afterFallback = await fakeBrowser.storage.session.get(null);
+    expect(afterFallback[VAULT_SESSION_KEY] ?? null).toBeNull();
+    expect(JSON.stringify(afterFallback)).not.toContain(
+      'sk-double-fault-secret',
+    );
+    await expect(
+      store.getCredential('openai-responses'),
+    ).rejects.toBeInstanceOf(VaultLockedError);
+
+    // 3. Locked vault -> session where BOTH session.remove AND fallback session.set(null) reject throws explicit combined error
+    sessionSetSpy.mockRestore();
+    const rawSessionSet = fakeBrowser.storage.session.set.bind(
+      fakeBrowser.storage.session,
+    );
+    const doubleFaultSessionSetSpy = vi
+      .spyOn(fakeBrowser.storage.session, 'set')
+      .mockImplementation(async (items) => {
+        if ((items as Record<string, unknown>)[VAULT_SESSION_KEY] === null) {
+          throw new Error('session.set(null) failed');
+        }
+        return rawSessionSet(items);
+      });
+
+    await expect(
+      store.setMode('session', {
+        preserveCredentials: true,
+        passphrase: 'double-fault-pass',
+      }),
+    ).rejects.toThrow(/local\.set failed.*session\.set\(null\) failed/);
+
+    localSetSpy.mockRestore();
+    sessionRemoveSpy.mockRestore();
+    doubleFaultSessionSetSpy.mockRestore();
+  });
+
+  it('notifies onStatusChanged subscribers and unsubscribes cleanly', async () => {
+    const store = new VaultStore();
+    const listener = vi.fn();
+    const unsubscribe = store.onStatusChanged(listener);
+
+    await store.initializeVault('status-watch-pass');
+    expect(listener).toHaveBeenCalled();
+
+    const countAfterInit = listener.mock.calls.length;
+    await store.lock();
+    expect(listener.mock.calls.length).toBeGreaterThan(countAfterInit);
+
+    const countAfterLock = listener.mock.calls.length;
+    unsubscribe();
+    await store.unlock('status-watch-pass');
+    expect(listener.mock.calls.length).toBe(countAfterLock);
+  });
+
+  it('keeps touchAutoLock lock-safe against concurrent lock()', async () => {
+    const store = new VaultStore();
+    await store.setAutoLockMinutes(10);
+    await store.initializeVault('locksafe-pass');
+
+    await Promise.all([store.touchAutoLock(), store.lock()]);
+
+    const status = await store.getStatus();
+    expect(status.locked).toBe(true);
+    const alarm = await fakeBrowser.alarms.get(VAULT_AUTOLOCK_ALARM);
+    expect(alarm).toBeUndefined();
+  });
+
   it('guards against prototype-pollution providerIds', async () => {
     const store = new VaultStore();
     await store.setMode('session');

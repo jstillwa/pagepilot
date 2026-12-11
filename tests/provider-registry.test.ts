@@ -72,6 +72,10 @@ describe('WS-2 Provider registry', () => {
     expect(() =>
       normalizeProviderBaseUrl('https://user:pass@api.openai.com/v1'),
     ).toThrow();
+    expect(() => normalizeProviderBaseUrl('http://2130706433/v1')).toThrow();
+    expect(() =>
+      normalizeProviderBaseUrl('https://api.openai.com/v1\u200b'),
+    ).toThrow();
 
     expect(() => resolveProviderBaseUrl('azure-foundry')).toThrow();
     expect(() => resolveProviderBaseUrl('custom-openai')).toThrow();

@@ -10,6 +10,7 @@ import {
   OLLAMA_ORIGIN_STRIP_RULE_ID,
   type PermissionsLike,
 } from '../src/permissions/host-permissions';
+import { OLLAMA_SERVE_COMMAND } from '../src/permissions/ollama-dnr';
 
 describe('WS-2 HostPermissionManager and Ollama DNR helper', () => {
   type RemovedCallback = (permissions: {
@@ -21,7 +22,6 @@ describe('WS-2 HostPermissionManager and Ollama DNR helper', () => {
     contains: ReturnType<typeof vi.fn<PermissionsLike['contains']>>;
     request: ReturnType<typeof vi.fn<PermissionsLike['request']>>;
     remove: ReturnType<typeof vi.fn<PermissionsLike['remove']>>;
-    getAll: ReturnType<typeof vi.fn<PermissionsLike['getAll']>>;
     onRemoved: PermissionsLike['onRemoved'] & {
       trigger: (permissions: {
         origins?: string[];
@@ -33,9 +33,6 @@ describe('WS-2 HostPermissionManager and Ollama DNR helper', () => {
     updateDynamicRules: ReturnType<
       typeof vi.fn<DeclarativeNetRequestLike['updateDynamicRules']>
     >;
-    getDynamicRules: ReturnType<
-      typeof vi.fn<NonNullable<DeclarativeNetRequestLike['getDynamicRules']>>
-    >;
   };
 
   beforeEach(() => {
@@ -45,9 +42,6 @@ describe('WS-2 HostPermissionManager and Ollama DNR helper', () => {
       contains: vi.fn<PermissionsLike['contains']>().mockResolvedValue(false),
       request: vi.fn<PermissionsLike['request']>().mockResolvedValue(true),
       remove: vi.fn<PermissionsLike['remove']>().mockResolvedValue(true),
-      getAll: vi
-        .fn<PermissionsLike['getAll']>()
-        .mockResolvedValue({ origins: [], permissions: [] }),
       onRemoved: {
         addListener: (cb) => {
           removedListeners.add(cb as RemovedCallback);
@@ -66,9 +60,6 @@ describe('WS-2 HostPermissionManager and Ollama DNR helper', () => {
       updateDynamicRules: vi
         .fn<DeclarativeNetRequestLike['updateDynamicRules']>()
         .mockResolvedValue(undefined),
-      getDynamicRules: vi
-        .fn<NonNullable<DeclarativeNetRequestLike['getDynamicRules']>>()
-        .mockResolvedValue([]),
     };
   });
 
@@ -268,5 +259,6 @@ describe('WS-2 HostPermissionManager and Ollama DNR helper', () => {
     expect(fallback.applied).toBe(false);
     expect(fallback.error).toContain('DNR modifyHeaders unsupported');
     expect(fallback.fallbackHint).toBe(getOllamaOriginsHint());
+    expect(OLLAMA_SERVE_COMMAND).toContain('OLLAMA_ORIGINS=');
   });
 });

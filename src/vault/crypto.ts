@@ -1,10 +1,16 @@
+import { encodeBase64 } from '../shared/base64';
+import { isPlainObject } from '../shared/guards';
+import { VaultCorruptError, VaultWrongPassphraseError } from './errors';
+
+export { VaultCorruptError, VaultWrongPassphraseError };
+
 export const VAULT_ENVELOPE_VERSION = 1;
 export const VAULT_KDF = 'PBKDF2-SHA256';
 export const VAULT_CIPHER = 'AES-256-GCM';
 export const PBKDF2_ITERATIONS = 600_000;
 export const SALT_BYTES = 16;
 export const IV_BYTES = 12;
-export const GCM_TAG_BYTES = 16;
+const GCM_TAG_BYTES = 16;
 const MAX_PBKDF2_ITERATIONS = 5_000_000;
 
 const textEncoder = new TextEncoder();
@@ -20,22 +26,20 @@ export interface EncryptedVaultEnvelope {
   ciphertext: string;
 }
 
-export class VaultWrongPassphraseError extends Error {
-  readonly code = 'VAULT_WRONG_PASSPHRASE' as const;
-
-  constructor(message = 'Incorrect vault passphrase.') {
-    super(message);
-    this.name = 'VaultWrongPassphraseError';
-  }
+export interface VaultKeyContext {
+  readonly key: CryptoKey;
+  readonly salt: Uint8Array<ArrayBuffer>;
+  readonly iterations: number;
 }
 
-export class VaultCorruptError extends Error {
-  readonly code = 'VAULT_CORRUPT' as const;
-
-  constructor(message = 'Vault payload is corrupt or malformed.') {
-    super(message);
-    this.name = 'VaultCorruptError';
-  }
+interface ParsedEncryptedEnvelope {
+  version: typeof VAULT_ENVELOPE_VERSION;
+  kdf: typeof VAULT_KDF;
+  iterations: number;
+  cipher: typeof VAULT_CIPHER;
+  salt: Uint8Array<ArrayBuffer>;
+  iv: Uint8Array<ArrayBuffer>;
+  ciphertext: Uint8Array<ArrayBuffer>;
 }
 
 function getWebCrypto(): Crypto {
@@ -46,17 +50,7 @@ function getWebCrypto(): Crypto {
   return webCrypto;
 }
 
-function encodeBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...chunk);
-  }
-  return btoa(binary);
-}
-
-function decodeBase64(
+function decodeEnvelopeBase64(
   value: unknown,
   fieldName: string,
 ): Uint8Array<ArrayBuffer> {
@@ -85,36 +79,31 @@ function decodeBase64(
   return bytes;
 }
 
-function buildEnvelopeAad(
-  version: number,
-  kdf: string,
-  iterations: number,
-  cipher: string,
-): Uint8Array<ArrayBuffer> {
-  const encoded = textEncoder.encode(
-    `${version}|${kdf}|${iterations}|${cipher}`,
-  );
-  const copy = new Uint8Array(new ArrayBuffer(encoded.byteLength));
-  copy.set(encoded);
-  return copy;
-}
-
 function toArrayBufferBytes(input: Uint8Array): Uint8Array<ArrayBuffer> {
   const copy = new Uint8Array(new ArrayBuffer(input.byteLength));
   copy.set(input);
   return copy;
 }
 
-export function generateSalt(): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(new ArrayBuffer(SALT_BYTES));
+function buildEnvelopeAad(
+  version: number,
+  kdf: string,
+  iterations: number,
+  cipher: string,
+): Uint8Array<ArrayBuffer> {
+  return toArrayBufferBytes(
+    textEncoder.encode(`${version}|${kdf}|${iterations}|${cipher}`),
+  );
+}
+
+function randomBytes(length: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(new ArrayBuffer(length));
   getWebCrypto().getRandomValues(bytes);
   return bytes;
 }
 
-export function generateIv(): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(new ArrayBuffer(IV_BYTES));
-  getWebCrypto().getRandomValues(bytes);
-  return bytes;
+export function generateSalt(): Uint8Array<ArrayBuffer> {
+  return randomBytes(SALT_BYTES);
 }
 
 export async function deriveVaultKey(
@@ -139,12 +128,9 @@ export async function deriveVaultKey(
   }
 
   const subtle = getWebCrypto().subtle;
-  const passphraseBytes = toArrayBufferBytes(textEncoder.encode(passphrase));
-  const saltBytes = toArrayBufferBytes(salt);
-
   const keyMaterial = await subtle.importKey(
     'raw',
-    passphraseBytes,
+    toArrayBufferBytes(textEncoder.encode(passphrase)),
     { name: 'PBKDF2' },
     false,
     ['deriveKey'],
@@ -154,68 +140,53 @@ export async function deriveVaultKey(
     {
       name: 'PBKDF2',
       hash: 'SHA-256',
-      salt: saltBytes,
+      salt: toArrayBufferBytes(salt),
       iterations,
     },
     keyMaterial,
-    {
-      name: 'AES-GCM',
-      length: 256,
-    },
+    { name: 'AES-GCM', length: 256 },
     false,
     ['encrypt', 'decrypt'],
   );
 }
 
-export interface ParsedEncryptedEnvelope {
-  version: typeof VAULT_ENVELOPE_VERSION;
-  kdf: typeof VAULT_KDF;
-  iterations: number;
-  cipher: typeof VAULT_CIPHER;
-  salt: Uint8Array<ArrayBuffer>;
-  iv: Uint8Array<ArrayBuffer>;
-  ciphertext: Uint8Array<ArrayBuffer>;
-}
-
-export function parseEncryptedEnvelope(raw: unknown): ParsedEncryptedEnvelope {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+function parseEncryptedEnvelope(raw: unknown): ParsedEncryptedEnvelope {
+  if (!isPlainObject(raw)) {
     throw new VaultCorruptError('Vault envelope must be a non-null object.');
   }
-  const record = raw as Record<string, unknown>;
-
-  if (record.version !== VAULT_ENVELOPE_VERSION) {
+  if (raw.version !== VAULT_ENVELOPE_VERSION) {
     throw new VaultCorruptError('Unsupported vault envelope version.');
   }
-  if (record.kdf !== VAULT_KDF) {
+  if (raw.kdf !== VAULT_KDF) {
     throw new VaultCorruptError('Unsupported vault key derivation function.');
   }
-  if (record.cipher !== VAULT_CIPHER) {
+  if (raw.cipher !== VAULT_CIPHER) {
     throw new VaultCorruptError('Unsupported vault cipher algorithm.');
   }
   if (
-    typeof record.iterations !== 'number' ||
-    !Number.isInteger(record.iterations) ||
-    record.iterations < PBKDF2_ITERATIONS ||
-    record.iterations > MAX_PBKDF2_ITERATIONS
+    typeof raw.iterations !== 'number' ||
+    !Number.isInteger(raw.iterations) ||
+    raw.iterations < PBKDF2_ITERATIONS ||
+    raw.iterations > MAX_PBKDF2_ITERATIONS
   ) {
     throw new VaultCorruptError('Invalid vault KDF iteration count.');
   }
 
-  const salt = decodeBase64(record.salt, 'salt');
+  const salt = decodeEnvelopeBase64(raw.salt, 'salt');
   if (salt.byteLength !== SALT_BYTES) {
     throw new VaultCorruptError(
       `Invalid salt length: expected ${SALT_BYTES} bytes.`,
     );
   }
 
-  const iv = decodeBase64(record.iv, 'iv');
+  const iv = decodeEnvelopeBase64(raw.iv, 'iv');
   if (iv.byteLength !== IV_BYTES) {
     throw new VaultCorruptError(
       `Invalid IV length: expected ${IV_BYTES} bytes.`,
     );
   }
 
-  const ciphertext = decodeBase64(record.ciphertext, 'ciphertext');
+  const ciphertext = decodeEnvelopeBase64(raw.ciphertext, 'ciphertext');
   if (ciphertext.byteLength < GCM_TAG_BYTES) {
     throw new VaultCorruptError('Encrypted vault ciphertext is truncated.');
   }
@@ -223,12 +194,20 @@ export function parseEncryptedEnvelope(raw: unknown): ParsedEncryptedEnvelope {
   return {
     version: VAULT_ENVELOPE_VERSION,
     kdf: VAULT_KDF,
-    iterations: record.iterations,
+    iterations: raw.iterations,
     cipher: VAULT_CIPHER,
     salt,
     iv,
     ciphertext,
   };
+}
+
+function parseVaultJson<T>(plaintext: string): T {
+  try {
+    return JSON.parse(plaintext) as T;
+  } catch {
+    throw new VaultCorruptError('Decrypted vault payload is not valid JSON.');
+  }
 }
 
 export async function encryptWithKey(
@@ -242,8 +221,7 @@ export async function encryptWithKey(
       `Invalid salt length: expected ${SALT_BYTES} bytes.`,
     );
   }
-  const iv = generateIv();
-  const encodedPlaintext = toArrayBufferBytes(textEncoder.encode(plaintext));
+  const iv = randomBytes(IV_BYTES);
   const aad = buildEnvelopeAad(
     VAULT_ENVELOPE_VERSION,
     VAULT_KDF,
@@ -259,7 +237,7 @@ export async function encryptWithKey(
       tagLength: GCM_TAG_BYTES * 8,
     },
     key,
-    encodedPlaintext,
+    toArrayBufferBytes(textEncoder.encode(plaintext)),
   );
 
   return {
@@ -319,29 +297,64 @@ export async function decryptWithKey(
   envelope: unknown,
   key: CryptoKey,
 ): Promise<string> {
-  const parsed = parseEncryptedEnvelope(envelope);
-  return decryptParsedWithKey(parsed, key);
+  return decryptParsedWithKey(parseEncryptedEnvelope(envelope), key);
 }
 
 export async function decryptJsonWithKey<T>(
   envelope: unknown,
   key: CryptoKey,
 ): Promise<T> {
-  const plaintext = await decryptWithKey(envelope, key);
-  try {
-    return JSON.parse(plaintext) as T;
-  } catch {
-    throw new VaultCorruptError('Decrypted vault payload is not valid JSON.');
-  }
+  return parseVaultJson<T>(await decryptWithKey(envelope, key));
+}
+
+export async function createEncryptedVault<T>(
+  value: T,
+  passphrase: string,
+): Promise<{ envelope: EncryptedVaultEnvelope; keyContext: VaultKeyContext }> {
+  const salt = generateSalt();
+  const key = await deriveVaultKey(passphrase, salt, PBKDF2_ITERATIONS);
+  const keyContext: VaultKeyContext = {
+    key,
+    salt,
+    iterations: PBKDF2_ITERATIONS,
+  };
+  const envelope = await sealEncryptedVault(value, keyContext);
+  return { envelope, keyContext };
+}
+
+export async function openEncryptedVault<T>(
+  envelope: unknown,
+  passphrase: string,
+): Promise<{ data: T; keyContext: VaultKeyContext }> {
+  const parsed = parseEncryptedEnvelope(envelope);
+  const key = await deriveVaultKey(passphrase, parsed.salt, parsed.iterations);
+  const plaintext = await decryptParsedWithKey(parsed, key);
+  return {
+    data: parseVaultJson<T>(plaintext),
+    keyContext: {
+      key,
+      salt: parsed.salt,
+      iterations: parsed.iterations,
+    },
+  };
+}
+
+export async function sealEncryptedVault<T>(
+  value: T,
+  keyContext: VaultKeyContext,
+): Promise<EncryptedVaultEnvelope> {
+  return encryptWithKey(
+    JSON.stringify(value),
+    keyContext.key,
+    keyContext.salt,
+    keyContext.iterations,
+  );
 }
 
 export async function encryptVaultText(
   plaintext: string,
   passphrase: string,
 ): Promise<EncryptedVaultEnvelope> {
-  if (typeof passphrase !== 'string' || passphrase.length === 0) {
-    throw new Error('Passphrase must not be empty.');
-  }
   const salt = generateSalt();
   const key = await deriveVaultKey(passphrase, salt, PBKDF2_ITERATIONS);
   return encryptWithKey(plaintext, key, salt, PBKDF2_ITERATIONS);
@@ -352,9 +365,6 @@ export async function decryptVaultText(
   passphrase: string,
 ): Promise<string> {
   const parsed = parseEncryptedEnvelope(envelope);
-  if (typeof passphrase !== 'string' || passphrase.length === 0) {
-    throw new VaultWrongPassphraseError('Passphrase must not be empty.');
-  }
   const key = await deriveVaultKey(passphrase, parsed.salt, parsed.iterations);
   return decryptParsedWithKey(parsed, key);
 }
@@ -370,10 +380,5 @@ export async function decryptVaultJson<T>(
   envelope: unknown,
   passphrase: string,
 ): Promise<T> {
-  const plaintext = await decryptVaultText(envelope, passphrase);
-  try {
-    return JSON.parse(plaintext) as T;
-  } catch {
-    throw new VaultCorruptError('Decrypted vault payload is not valid JSON.');
-  }
+  return parseVaultJson<T>(await decryptVaultText(envelope, passphrase));
 }
