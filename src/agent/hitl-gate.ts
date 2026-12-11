@@ -150,10 +150,13 @@ export async function executeAskUserHitl(
     target.run.abortController.signal,
   );
   const rawReply = decision.userResponse ?? decision.reason ?? '';
-  const liveSecrets = await target.run.getActiveSecrets();
-  const scrubbedReply = redactText(
-    scrubDialogSecretAssignments(redactSecrets(rawReply, liveSecrets)),
-  );
+  const { secrets, complete } = await target.run.getActiveSecrets();
+  const scrubbedReply =
+    !complete && rawReply.length > 0
+      ? '[User reply withheld because vault is locked; unlock vault to verify credentials]'
+      : redactText(
+          scrubDialogSecretAssignments(redactSecrets(rawReply, secrets)),
+        );
   const safeReceiptData = {
     ok: decision.approved,
     response: '[User reply hidden]',

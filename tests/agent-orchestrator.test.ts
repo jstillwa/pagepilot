@@ -2754,4 +2754,99 @@ describe('WS-6 Compiled tool registry & orchestrator integration (INV-002, INV-0
       response: '[User reply hidden]',
     });
   });
+
+  it('INV-004: fails closed in ask_user when vault auto-locks mid-run before ask_user resolves', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const vaultStore = new VaultStore();
+    await vaultStore.initializeVault('vault-pass-autolock');
+    await vaultStore.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'opaque-initial-key-0002',
+    });
+
+    const lockedSecretKey = 'opaque-locked-secret-6655';
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const events: OrchestratorEvent[] = [];
+
+    const orch = new AgentOrchestrator({
+      driver,
+      vaultStore,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          seenRequests.push(structuredClone(req));
+          return baseClient.stream({
+            ...req,
+            target: {
+              wire: 'mock',
+              baseUrl: '',
+              model: 'mock-model',
+              providerId: 'mock',
+            },
+          });
+        }),
+        complete: baseClient.complete,
+      },
+      onHitlRequest: async () => {
+        // Provider B key is saved mid-run, then vault locks BEFORE ask_user resolves
+        await vaultStore.setCredential({
+          providerId: 'anthropic',
+          apiKey: lockedSecretKey,
+        });
+        await vaultStore.lock();
+        return {
+          approved: true,
+          userResponse: lockedSecretKey,
+        };
+      },
+      onEvent: (e) => events.push(e),
+    });
+
+    const res = await orch.run({
+      sessionId: 'sess-locked-midrun-ask',
+      goal: 'Fail closed when vault locks mid-run before ask_user resolves',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'openai-responses',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'u1', name: 'ask_user', arguments: { prompt: 'Secret?' } },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    const serializedEvents = JSON.stringify(events);
+    const serializedReceipts = JSON.stringify(res.receipts);
+    const serializedRequestMessages = JSON.stringify(
+      seenRequests.map((r) => r.messages),
+    );
+    const serializedCheckpoint = JSON.stringify(
+      await sessionStore.loadCheckpoint('sess-locked-midrun-ask'),
+    );
+
+    expect(serializedEvents).not.toContain(lockedSecretKey);
+    expect(serializedReceipts).not.toContain(lockedSecretKey);
+    expect(serializedRequestMessages).not.toContain(lockedSecretKey);
+    expect(serializedCheckpoint).not.toContain(lockedSecretKey);
+    expect(serializedRequestMessages).toContain(
+      'withheld because vault is locked',
+    );
+    expect(res.receipts[0]?.data).toEqual({
+      ok: true,
+      response: '[User reply hidden]',
+    });
+  });
 });

@@ -149,7 +149,7 @@ export async function clearSessionWithDriver(
 
 async function collectAllVaultSecrets(
   vaultStore: VaultStore,
-): Promise<string[]> {
+): Promise<{ secrets: string[]; complete: boolean }> {
   const secrets = new Set<string>();
   for (const id of PROVIDER_IDS) {
     try {
@@ -165,14 +165,13 @@ async function collectAllVaultSecrets(
         secrets.add(s);
       }
     } catch (err) {
-      if (
-        err instanceof VaultLockedError ||
-        err instanceof VaultUninitializedError
-      )
-        break;
+      if (err instanceof VaultLockedError)
+        return { secrets: [...secrets], complete: false };
+      if (err instanceof VaultUninitializedError)
+        return { secrets: [...secrets], complete: true };
     }
   }
-  return [...secrets];
+  return { secrets: [...secrets], complete: true };
 }
 
 export async function initializeRunStateAndTarget(params: {
@@ -201,12 +200,13 @@ export async function initializeRunStateAndTarget(params: {
     hasIncognitoTab: params.hasIncognitoTab ?? false,
     lastKnownUrl: '',
     activeSecrets: [],
-    getActiveSecrets: async () => [
-      ...new Set([
-        ...runState.activeSecrets,
-        ...(await collectAllVaultSecrets(params.vaultStore)),
-      ]),
-    ],
+    getActiveSecrets: async () => {
+      const vaultRes = await collectAllVaultSecrets(params.vaultStore);
+      return {
+        secrets: [...new Set([...runState.activeSecrets, ...vaultRes.secrets])],
+        complete: vaultRes.complete,
+      };
+    },
     abortController: new AbortController(),
     dnrManager: null,
   };
@@ -217,11 +217,9 @@ export async function initializeRunStateAndTarget(params: {
     params.options,
     params.vaultStore,
   );
+  const initVault = await collectAllVaultSecrets(params.vaultStore);
   runState.activeSecrets.push(
-    ...new Set([
-      ...collectTargetSecrets(target),
-      ...(await collectAllVaultSecrets(params.vaultStore)),
-    ]),
+    ...new Set([...collectTargetSecrets(target), ...initVault.secrets]),
   );
   await syncModeWithDriver(params.mode, runState.driver);
   return { runState, target };
