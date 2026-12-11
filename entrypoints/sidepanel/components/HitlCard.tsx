@@ -67,13 +67,15 @@ const HITL_KIND_META: Readonly<Record<HitlKind, HitlKindMeta>> = {
   },
 };
 
-function renderResolutionNote(resolution: HitlDecision): ComponentChildren {
-  if (resolution.userResponse) {
-    return (
-      <p className="hitl-resolved-reply">
-        Reply: <span>{redactText(resolution.userResponse)}</span>
-      </p>
-    );
+function renderResolutionNote(
+  kind: HitlKind,
+  resolution: HitlDecision,
+): ComponentChildren {
+  if (
+    resolution.userResponse !== undefined ||
+    (kind === 'ask_user' && resolution.approved)
+  ) {
+    return <p className="hitl-resolved-reply">Reply submitted</p>;
   }
   if (resolution.reason) {
     return (
@@ -293,7 +295,7 @@ export function HitlCard({ request, resolution, onResolve }: HitlCardProps) {
           )}
         </div>
       ) : (
-        renderResolutionNote(resolution)
+        renderResolutionNote(request.kind, resolution)
       )}
     </section>
   );

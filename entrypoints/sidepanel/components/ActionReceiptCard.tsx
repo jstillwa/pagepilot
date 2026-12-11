@@ -6,6 +6,36 @@ export interface ActionReceiptCardProps {
   receipt: CheckpointToolReceipt;
 }
 
+function sanitizeReceiptData(
+  tool: CheckpointToolReceipt['tool'],
+  data: unknown,
+): unknown {
+  const redacted = redactReceipt(data);
+  if (tool !== 'ask_user' || redacted === undefined) {
+    return redacted;
+  }
+  if (typeof redacted === 'string') {
+    return '[User reply hidden]';
+  }
+  if (
+    redacted !== null &&
+    typeof redacted === 'object' &&
+    !Array.isArray(redacted)
+  ) {
+    const masked: Record<string, unknown> = {
+      ...(redacted as Record<string, unknown>),
+    };
+    if ('response' in masked) {
+      masked.response = '[User reply hidden]';
+    }
+    if ('userResponse' in masked) {
+      masked.userResponse = '[User reply hidden]';
+    }
+    return masked;
+  }
+  return redacted;
+}
+
 export function ActionReceiptCard({ receipt }: ActionReceiptCardProps) {
   const [expanded, setExpanded] = useState(false);
 
@@ -20,9 +50,13 @@ export function ActionReceiptCard({ receipt }: ActionReceiptCardProps) {
   const formattedSafeData = useMemo(
     () =>
       receipt.data !== undefined
-        ? JSON.stringify(redactReceipt(receipt.data), null, 2)
+        ? JSON.stringify(
+            sanitizeReceiptData(receipt.tool, receipt.data),
+            null,
+            2,
+          )
         : null,
-    [receipt.data],
+    [receipt.tool, receipt.data],
   );
 
   return (

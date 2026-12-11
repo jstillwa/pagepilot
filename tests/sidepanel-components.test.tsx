@@ -113,10 +113,12 @@ describe('Sidepanel components regression suite (W0-B)', () => {
   });
 
   describe('ActionReceiptCard', () => {
-    it('redacts raw secrets in summary, errorCode, and ask_user/receipt data (INV-007)', () => {
+    it('hides ask_user reply fields and redacts raw secrets in summary, errorCode, and receipt data (INV-007)', () => {
       const rawApiKey = 'sk-ant-api03-secretvalue1234567890';
       const rawBearer = 'Bearer secret_bearer_token_abcdef';
       const rawPassword = 'super-secret-password-value';
+      const rawPassphrase = 'Passphrase: correct horse battery staple';
+      const customKey = 'custom_live_key_998877665544332211';
 
       act(() => {
         render(
@@ -130,6 +132,8 @@ describe('Sidepanel components regression suite (W0-B)', () => {
               summary: `User provided ${rawApiKey} for https://app.example/cb?access_token=tok123`,
               errorCode: `ERR:${rawApiKey}`,
               data: {
+                ok: true,
+                response: `${rawPassphrase} and ${customKey}`,
                 userResponse: `My key is ${rawApiKey} and auth ${rawBearer}`,
                 password: rawPassword,
                 nested: {
@@ -155,14 +159,53 @@ describe('Sidepanel components regression suite (W0-B)', () => {
       });
 
       const details = getByTestId(container, 'receipt-details');
+      expect(details.textContent).not.toContain(rawPassphrase);
+      expect(details.textContent).not.toContain('correct horse battery staple');
+      expect(details.textContent).not.toContain(customKey);
       expect(details.textContent).not.toContain(rawApiKey);
       expect(details.textContent).not.toContain('secret_bearer_token_abcdef');
       expect(details.textContent).not.toContain(rawPassword);
       expect(details.textContent).not.toContain('oauth_secret_99');
-      expect(details.textContent).toContain('[REDACTED:SECRET]');
+      expect(details.textContent).toContain('[User reply hidden]');
       expect(details.textContent).toContain('[REDACTED]');
       expect(details.textContent).toContain('elementCount');
       expect(details.textContent).toContain('https://auth.example/done');
+    });
+
+    it('redacts token-shaped secrets in non-ask_user receipt data via redactReceipt', () => {
+      const rawBearer = 'Bearer secret_bearer_token_abcdef';
+      act(() => {
+        render(
+          <ActionReceiptCard
+            receipt={{
+              id: 'rcpt-read-1',
+              turn: 2,
+              tool: 'read_page',
+              ok: true,
+              summary: 'Read page ok',
+              data: {
+                authHeader: rawBearer,
+                note: `Header was ${rawBearer}`,
+                elementCount: 12,
+              },
+              timestamp: 1_700_000_000_000,
+            }}
+          />,
+          container,
+        );
+      });
+
+      act(() => {
+        container
+          .querySelector<HTMLButtonElement>('button.receipt-toggle')
+          ?.click();
+      });
+
+      const details = getByTestId(container, 'receipt-details');
+      expect(details.textContent).not.toContain('secret_bearer_token_abcdef');
+      expect(details.textContent).toContain('[REDACTED]');
+      expect(details.textContent).toContain('[REDACTED:SECRET]');
+      expect(details.textContent).toContain('elementCount');
     });
 
     it('omits receipt-json when data is undefined', () => {
@@ -272,7 +315,7 @@ describe('Sidepanel components regression suite (W0-B)', () => {
       );
     });
 
-    it('handles ask_user submit, dismiss, and resolved reply redaction', () => {
+    it('handles ask_user submit, dismiss, and omits userResponse on resolved history (INV-007)', () => {
       const onResolve = vi.fn();
 
       act(() => {
@@ -320,6 +363,9 @@ describe('Sidepanel components regression suite (W0-B)', () => {
         reason: 'User dismissed prompt.',
       });
 
+      const passphraseReply = 'Passphrase: correct horse battery staple';
+      const customKeyReply = 'custom_live_key_998877665544332211';
+
       act(() => {
         render(
           <HitlCard
@@ -334,7 +380,7 @@ describe('Sidepanel components regression suite (W0-B)', () => {
             }}
             resolution={{
               approved: true,
-              userResponse: 'Token sk-ant-api03-secretvalue1234567890',
+              userResponse: `${passphraseReply} ${customKeyReply}`,
             }}
             onResolve={onResolve}
           />,
@@ -345,8 +391,12 @@ describe('Sidepanel components regression suite (W0-B)', () => {
       expect(getByTestId(container, 'hitl-resolution-badge').textContent).toBe(
         'Replied',
       );
-      expect(container.textContent).not.toContain('secretvalue1234567890');
-      expect(container.textContent).toContain('[REDACTED:SECRET]');
+      expect(container.textContent).toContain('Reply submitted');
+      expect(container.textContent).not.toContain(passphraseReply);
+      expect(container.textContent).not.toContain(
+        'correct horse battery staple',
+      );
+      expect(container.textContent).not.toContain(customKeyReply);
     });
 
     it('distinguishes destructive and non-destructive confirm buttons', () => {
