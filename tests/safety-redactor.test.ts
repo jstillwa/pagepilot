@@ -202,11 +202,19 @@ describe('WS-5 redactor (INV-007)', () => {
     expect(receipt.nested.secret).toBe('top-secret');
   });
 
-  it('redacts sibling value/readback fields on password/secret-named objects and handles circular references', () => {
+  it('redacts sibling value/readback/outlineDiff fields on password/secret-named objects and handles circular references', () => {
     const siblingReceipt = redactReceipt({
       inputType: 'password',
       name: 'password',
       value: 'synthetic-secret-123',
+      readbackValue: 'synthetic-secret-readback-val',
+      readbackText: 'synthetic-secret-readback-text',
+      outlineDiff: {
+        beforeName: 'Password',
+        afterName: 'Password',
+        beforeValue: 'old-secret',
+        afterValue: 'new-secret',
+      },
       readback: {
         name: 'token',
         value: 'synthetic-token-456',
@@ -215,11 +223,24 @@ describe('WS-5 redactor (INV-007)', () => {
       malformedUrl: 'http://alice:synthetic-secret@example.com:bad/path',
     });
     expect(siblingReceipt.value).toBe('[REDACTED]');
+    expect(siblingReceipt.readbackValue).toBe('[REDACTED]');
+    expect(siblingReceipt.readbackText).toBe('[REDACTED]');
+    expect(siblingReceipt.outlineDiff.beforeValue).toBe('[REDACTED]');
+    expect(siblingReceipt.outlineDiff.afterValue).toBe('[REDACTED]');
     expect(siblingReceipt.readback.value).toBe('[REDACTED]');
     expect(siblingReceipt.hashUrl).toBe(
       'https://app.example/#/callback?code=REDACTED',
     );
     expect(siblingReceipt.malformedUrl).toBe('[REDACTED:URL]');
+
+    const scrubbedLog = redactLogPayload({
+      inputType: 'password',
+      name: 'password',
+      readbackValue: 'synthetic-secret-123',
+      readbackText: 'synthetic-secret-123',
+    });
+    expect(scrubbedLog.readbackValue).toBe('[REDACTED]');
+    expect(scrubbedLog.readbackText).toBe('[REDACTED]');
 
     const circular: Record<string, unknown> = {
       name: 'apiKey',

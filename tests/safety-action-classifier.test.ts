@@ -217,6 +217,7 @@ describe('WS-5 action-classifier & TOCTOU (INV-005)', () => {
     expect(sameOriginLink.level).toBe('allow');
 
     // Regression: Cross-origin GET form submission MUST require confirmation
+    // even when caller passes a same-origin targetUrl
     const crossOriginGetForm = classifyAction(
       {
         ref: 'f0_e36',
@@ -228,10 +229,29 @@ describe('WS-5 action-classifier & TOCTOU (INV-005)', () => {
         formAction: 'https://evil.example/collect',
         pageUrl: 'https://shop.example/cart',
       },
-      { action: 'click' },
+      { action: 'click', targetUrl: 'https://shop.example/preview' },
     );
     expect(crossOriginGetForm.level).toBe('confirm');
     expect(crossOriginGetForm.reasons).toContain('CROSS_ORIGIN_NAVIGATION');
+
+    const conflictingVerify = verifyActionTarget(
+      crossOriginGetForm.snapshot,
+      {
+        ref: 'f0_e36',
+        tagName: 'button',
+        role: 'button',
+        accessibleName: 'Continue',
+        isSubmitControl: true,
+        formMethod: 'GET',
+        formAction: 'https://evil.example/collect',
+        pageUrl: 'https://shop.example/cart',
+      },
+      { action: 'click', targetUrl: 'https://shop.example/preview' },
+    );
+    expect(conflictingVerify.ok).toBe(true);
+    if (conflictingVerify.ok) {
+      expect(conflictingVerify.classification.level).toBe('confirm');
+    }
 
     // Regression: Same-origin GET form submission stays allow
     const sameOriginGetForm = classifyAction(

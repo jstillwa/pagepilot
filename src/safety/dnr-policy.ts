@@ -310,7 +310,7 @@ export class DnrPolicyManager {
     if (!this.active) {
       return;
     }
-    if (this.tabIds.length > 0 && !this.tabIds.includes(details.tabId)) {
+    if (this.tabIds.length === 0 || !this.tabIds.includes(details.tabId)) {
       return;
     }
     // Avoid infinite redirect loop on our own blanking fallback page
@@ -394,6 +394,10 @@ export class DnrPolicyManager {
       this.tabIds = [...tabIds];
     }
     if (this.active) {
+      if (this.tabIds.length === 0) {
+        await this.deactivate();
+        return;
+      }
       await this.applyRules();
     }
   }
@@ -401,6 +405,10 @@ export class DnrPolicyManager {
   async setTrackedTabIds(tabIds: readonly number[]): Promise<void> {
     this.tabIds = [...tabIds];
     if (this.active) {
+      if (this.tabIds.length === 0) {
+        await this.deactivate();
+        return;
+      }
       await this.applyRules();
     }
   }

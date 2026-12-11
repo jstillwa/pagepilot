@@ -290,6 +290,27 @@ describe('WS-5 dnr-policy (INV-006)', () => {
     });
     expect(tabsUpdate).not.toHaveBeenCalled();
 
-    await manager.deactivate();
+    // Clearing tracked tabs deactivates cleanly and never redirects unrelated tabs
+    await manager.setTrackedTabIds([]);
+    expect(manager.isActive()).toBe(false);
+    expect(manager.getActiveRuleIds()).toEqual([]);
+    expect(fakeBrowser.webNavigation.onCommitted.hasListeners()).toBe(false);
+
+    tabsUpdate.mockClear();
+    await fakeBrowser.webNavigation.onCommitted.trigger({
+      ...baseDetails,
+      tabId: 99,
+      url: 'https://chase.com/login',
+    });
+    expect(tabsUpdate).not.toHaveBeenCalled();
+
+    // Same atomic deactivation when updatePolicy(..., []) clears tabIds while active
+    await manager.setTrackedTabIds([10]);
+    await manager.activate();
+    expect(manager.isActive()).toBe(true);
+    await manager.updatePolicy({ allowlist: ['example.com'] }, []);
+    expect(manager.isActive()).toBe(false);
+    expect(manager.getActiveRuleIds()).toEqual([]);
+    expect(fakeBrowser.webNavigation.onCommitted.hasListeners()).toBe(false);
   });
 });

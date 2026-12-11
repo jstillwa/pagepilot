@@ -371,25 +371,33 @@ export function classifyAction(
   const pageOrigin = safeCanonicalOrigin(pageUrl);
   const isFormSubmitNavigation =
     isSubmitOrActivation && resolvedFormAction !== undefined;
-  const destinationUrl = isFormSubmitNavigation
-    ? (targetUrl ?? resolvedFormAction)
-    : targetUrl;
-  const destinationOrigin = safeCanonicalOrigin(destinationUrl);
-  const isNavigationIntent =
+  const isLinkOrNavIntent =
     action === 'navigate' ||
     action === 'manage_tabs' ||
-    (action === 'click' && (tagName === 'a' || role === 'link')) ||
-    isFormSubmitNavigation;
-  const hasExplicitDisallowedScheme =
-    destinationUrl !== undefined &&
-    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(destinationUrl.trim()) &&
-    destinationOrigin === null;
-  if (
-    isNavigationIntent &&
-    (hasExplicitDisallowedScheme ||
+    (action === 'click' && (tagName === 'a' || role === 'link'));
+  const isNavigationIntent = isLinkOrNavIntent || isFormSubmitNavigation;
+
+  const isCrossOriginOrDisallowed = (
+    candidateUrl: string | undefined,
+  ): boolean => {
+    if (!candidateUrl) {
+      return false;
+    }
+    const candidateOrigin = safeCanonicalOrigin(candidateUrl);
+    const hasExplicitDisallowedScheme =
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidateUrl.trim()) &&
+      candidateOrigin === null;
+    return (
+      hasExplicitDisallowedScheme ||
       (pageOrigin !== null &&
-        destinationOrigin !== null &&
-        pageOrigin !== destinationOrigin))
+        candidateOrigin !== null &&
+        pageOrigin !== candidateOrigin)
+    );
+  };
+
+  if (
+    (isFormSubmitNavigation && isCrossOriginOrDisallowed(resolvedFormAction)) ||
+    (isNavigationIntent && isCrossOriginOrDisallowed(targetUrl))
   ) {
     confirmReasons.add('CROSS_ORIGIN_NAVIGATION');
   }

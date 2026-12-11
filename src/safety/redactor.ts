@@ -518,6 +518,8 @@ const SENSITIVE_OBJECT_ID_KEYS = new Set([
 const SENSITIVE_SIBLING_VALUE_KEYS = new Set([
   'value',
   'readback',
+  'readbackvalue',
+  'readbacktext',
   'defaultvalue',
   'text',
   'textcontent',
@@ -528,6 +530,11 @@ const SENSITIVE_SIBLING_VALUE_KEYS = new Set([
   'secretvalue',
   'content',
   'data',
+  'outlinediff',
+  'beforename',
+  'aftername',
+  'beforevalue',
+  'aftervalue',
   'accessiblename',
   'arialabel',
   'title',
@@ -579,7 +586,11 @@ function collectObjectCapturedSecrets(obj: Record<string, unknown>): string[] {
       v.length > 0 &&
       (k === 'value' ||
         k === 'readback' ||
+        k === 'readbackValue' ||
+        k === 'readbackText' ||
         k === 'defaultValue' ||
+        k === 'beforeValue' ||
+        k === 'afterValue' ||
         k === 'text' ||
         k === 'textContent')
     ) {
