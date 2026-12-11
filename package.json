@@ -1,0 +1,37 @@
+{
+  "name": "byok-browser-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-browser BYOK agentic browser-control WebExtension (Alpha)",
+  "type": "module",
+  "packageManager": "pnpm@12.6.0",
+  "scripts": {
+    "dev": "wxt",
+    "dev:firefox": "wxt -b firefox --mv3",
+    "build": "wxt build",
+    "build:chrome": "wxt build -b chrome",
+    "build:edge": "wxt build -b edge",
+    "build:firefox": "wxt build -b firefox --mv3",
+    "zip": "wxt zip",
+    "zip:firefox": "wxt zip -b firefox --mv3",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "typecheck": "wxt prepare && tsc --noEmit",
+    "test": "vitest run",
+    "verify:builds": "node scripts/verify-builds.mjs",
+    "postinstall": "wxt prepare"
+  },
+  "dependencies": {
+    "eventsource-parser": "^4.1.3",
+    "preact": "^11.2.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.9",
+    "happy-dom": "^21.0.4",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2",
+    "web-ext": "^9.2.0",
+    "wxt": "^0.21.5"
+  }
+}
