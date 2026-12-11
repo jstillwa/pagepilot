@@ -114,6 +114,8 @@ export interface LlmRequest {
   tools?: LlmToolDefinition[];
   temperature?: number;
   maxTokens?: number;
+  /** Cap on aggregate decoded output bytes (text + reasoning + tool args) per turn; defaults to 4 MiB */
+  maxOutputBytes?: number;
   signal?: AbortSignal;
   mockScript?: MockScript;
 }
@@ -212,37 +214,67 @@ export function getErrorMessage(err: unknown): string {
   return 'Unexpected error';
 }
 
-const SECRET_QUERY_PARAMS = new Set([
-  'key',
-  'api_key',
-  'apikey',
-  'token',
-  'access_token',
-  'secret',
+const SECRET_QUERY_PARAM_RE =
+  /^(?:key|api[_-]?key|apikey|token|access[_-]?token|secret|auth|password|sig|subscription[_-]?key|x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key)$/i;
+const SECRET_QUERY_SUFFIX_RE =
+  /(?:^|[_-])(?:key|token|secret|password|auth)(?:$|[_-])/i;
+
+const BLOCKED_METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  '169.254.169.254',
+  '169.254.170.2',
 ]);
 
 const DEFAULT_MAX_SSE_BUFFER_BYTES = 1024 * 1024;
+const DEFAULT_MAX_ERROR_BODY_BYTES = 16 * 1024;
+export const DEFAULT_MAX_STREAM_OUTPUT_BYTES = 4 * 1024 * 1024;
+const MAX_STREAM_RAW_SSE_BYTES = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_CHARS = 400;
 
 export const OLLAMA_403_REMEDIATION_HINT =
   'Local model server rejected the extension Origin (HTTP 403). For Ollama, restart with OLLAMA_ORIGINS="chrome-extension://*,moz-extension://*" or enable the extension localhost Origin-strip rule. For llama.cpp server, ensure localhost origin access is permitted.';
+
+export function collectTargetSecrets(target: LlmProviderTarget): string[] {
+  const secrets: string[] = [];
+  if (target.apiKey && target.apiKey.length > 0) {
+    secrets.push(target.apiKey);
+  }
+  if (target.headers) {
+    for (const value of Object.values(target.headers)) {
+      if (typeof value === 'string' && value.length > 0) {
+        secrets.push(value);
+      }
+    }
+  }
+  return secrets;
+}
 
 export function redactSecrets(
   text: string,
   extraSecrets: readonly (string | undefined)[] = [],
 ): string {
   let sanitized = text;
-  for (const secret of extraSecrets) {
-    if (secret && secret.length >= 4) {
+  const nonEmptySecrets = extraSecrets
+    .filter((s): s is string => typeof s === 'string' && s.length > 0)
+    .sort((a, b) => b.length - a.length);
+
+  for (const secret of nonEmptySecrets) {
+    if (secret.length >= 3) {
       sanitized = sanitized.split(secret).join('[REDACTED]');
+    } else if (sanitized.includes(secret)) {
+      // A 1-2 character secret cannot be safely substring-replaced across prose,
+      // so suppress the raw detail completely rather than risk echoing it.
+      return '[redacted upstream detail]';
     }
   }
+
   sanitized = sanitized
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [REDACTED]')
-    .replace(/\bsk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
-    .replace(/\bAIza[A-Za-z0-9_-]{16,}/g, '[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\bsk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{6,}/g, '[REDACTED]')
+    .replace(/\bAIza[A-Za-z0-9_-]{10,}/g, '[REDACTED]')
     .replace(
-      /([?&](?:key|api_key|apikey|token|access_token|secret)=)[^&\s]+/gi,
+      /([?&][^=&\s]*(?:key|token|secret|password|auth|sig)[^=&\s]*=)[^&\s]+/gi,
       '$1[REDACTED]',
     );
   return sanitized;
@@ -281,14 +313,6 @@ export function isLoopbackHost(hostname: string): boolean {
   );
 }
 
-function isBlockedIpv4(a: number, b: number): boolean {
-  if (a === 0 || a === 10 || a >= 224) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  return false;
-}
-
 function parseIpv4Quad(host: string): [number, number, number, number] | null {
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!match) return null;
@@ -304,53 +328,160 @@ function parseIpv4Quad(host: string): [number, number, number, number] | null {
   return octets as [number, number, number, number];
 }
 
-function isBlockedPrivateOrMetadataHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+function isLanIpv4(a: number, b: number): boolean {
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function isAlwaysBlockedIpv4(a: number, b: number): boolean {
+  // 0.0.0.0/8 (unspecified), 169.254.0.0/16 (link-local & cloud metadata), >=224 (multicast/reserved)
+  if (a === 0 || a >= 224) return true;
+  if (a === 169 && b === 254) return true;
+  return false;
+}
+
+function extractMappedIpv4(
+  host: string,
+): [number, number, number, number] | null {
+  const mappedDotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(
+    host,
+  );
+  if (mappedDotted?.[1]) {
+    return parseIpv4Quad(mappedDotted[1]);
+  }
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (mappedHex?.[1] && mappedHex[2]) {
+    const hi = Number.parseInt(mappedHex[1], 16);
+    const lo = Number.parseInt(mappedHex[2], 16);
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  }
+  return null;
+}
+
+function isAwsIpv6MetadataHost(host: string): boolean {
+  // Matches fd00:ec2::254 and expanded forms like fd00:ec2:0:0:0:0:0:254
+  if (host === 'fd00:ec2::254') return true;
+  return /^fd00:0*ec2(?::0+){0,5}:0*254$/.test(host);
+}
+
+function isAlwaysBlockedHost(hostname: string): boolean {
+  const host = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
   if (!host) return true;
 
-  if (host === '::' || host === '::0' || host === '0:0:0:0:0:0:0:0') {
+  if (
+    BLOCKED_METADATA_HOSTS.has(host) ||
+    isAwsIpv6MetadataHost(host) ||
+    host === '::' ||
+    host === '::0' ||
+    host === '0:0:0:0:0:0:0:0'
+  ) {
     return true;
   }
 
   const ipv4 = parseIpv4Quad(host);
   if (ipv4) {
-    // Loopback 127.0.0.1 is handled explicitly via isLoopbackHost; other 127.x.x.x are blocked
     if (ipv4[0] === 127 && host !== '127.0.0.1') return true;
-    return isBlockedIpv4(ipv4[0], ipv4[1]);
+    return isAlwaysBlockedIpv4(ipv4[0], ipv4[1]);
   }
 
-  // IPv4-mapped IPv6 normalized by WHATWG URL as ::ffff:xxxx:xxxx or ::ffff:a.b.c.d
-  const mappedDotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(
-    host,
-  );
-  if (mappedDotted?.[1]) {
-    const mappedV4 = parseIpv4Quad(mappedDotted[1]);
-    if (mappedV4) {
-      if (mappedV4[0] === 127) return true;
-      return isBlockedIpv4(mappedV4[0], mappedV4[1]);
-    }
+  const mappedV4 = extractMappedIpv4(host);
+  if (mappedV4) {
+    if (mappedV4[0] === 127) return true;
+    return isAlwaysBlockedIpv4(mappedV4[0], mappedV4[1]);
   }
 
-  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
-  if (mappedHex?.[1] && mappedHex[2]) {
-    const hi = Number.parseInt(mappedHex[1], 16);
-    const lo = Number.parseInt(mappedHex[2], 16);
-    const a = (hi >> 8) & 0xff;
-    const b = hi & 0xff;
-    if (a === 127 && !(a === 127 && b === 0 && lo === 1)) return true;
-    if (a === 127) return true;
-    return isBlockedIpv4(a, b);
-  }
-
-  // IPv6 unique-local fc00::/7 and link-local fe80::/10
-  if (/^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host)) {
+  // IPv6 link-local fe80::/10
+  if (/^fe[89ab][0-9a-f]:/.test(host)) {
     return true;
   }
 
   return false;
 }
 
-export function validateProviderUrl(rawUrl: string): URL {
+function isLocalOrLanHost(hostname: string): boolean {
+  const host = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+  if (isLoopbackHost(host)) return true;
+
+  const ipv4 = parseIpv4Quad(host);
+  if (ipv4) {
+    return isLanIpv4(ipv4[0], ipv4[1]);
+  }
+
+  const mappedV4 = extractMappedIpv4(host);
+  if (mappedV4) {
+    return isLanIpv4(mappedV4[0], mappedV4[1]);
+  }
+
+  // IPv6 unique-local fc00::/7 (excluding fd00:ec2::254 blocked earlier)
+  if (/^f[cd][0-9a-f]{2}:/.test(host)) {
+    return true;
+  }
+
+  // Single-label hostnames (e.g. "ollama", "lmstudio") and local LAN suffixes
+  if (!host.includes('.')) return true;
+  if (
+    host.endsWith('.local') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function decodeURIComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function urlContainsApiKey(parsed: URL, apiKey: string | undefined): boolean {
+  if (!apiKey || apiKey.length === 0) return false;
+
+  for (const val of parsed.searchParams.values()) {
+    if (val === apiKey) return true;
+    if (apiKey.length >= 4 && val.includes(apiKey)) return true;
+  }
+
+  const hashValue = parsed.hash.startsWith('#')
+    ? parsed.hash.slice(1)
+    : parsed.hash;
+  if (hashValue === apiKey) return true;
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  for (const seg of segments) {
+    if (seg === apiKey || decodeURIComponentSafe(seg) === apiKey) return true;
+  }
+
+  if (apiKey.length >= 4) {
+    const encodedKey = encodeURIComponent(apiKey);
+    const haystack = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    const decodedHaystack = decodeURIComponentSafe(haystack);
+    if (
+      haystack.includes(apiKey) ||
+      haystack.includes(encodedKey) ||
+      decodedHaystack.includes(apiKey)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function validateProviderUrl(rawUrl: string, apiKey?: string): URL {
   if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
     throw new LlmError('INVALID_CONFIG', 'Provider baseUrl is required', {
       retryable: false,
@@ -386,30 +517,41 @@ export function validateProviderUrl(rawUrl: string): URL {
     );
   }
 
-  if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+  if (isAlwaysBlockedHost(parsed.hostname)) {
     throw new LlmError(
       'INVALID_CONFIG',
-      'Plaintext http:// is permitted only for loopback local model servers (localhost, 127.0.0.1, ::1)',
+      'Provider host is a blocked link-local, metadata, or unspecified address',
       { retryable: false },
     );
   }
 
-  if (isBlockedPrivateOrMetadataHost(parsed.hostname)) {
+  if (parsed.protocol === 'http:' && !isLocalOrLanHost(parsed.hostname)) {
     throw new LlmError(
       'INVALID_CONFIG',
-      'Provider host is a blocked private, link-local, or unspecified address',
+      'Plaintext http:// is permitted only for loopback or local network model servers; use https:// for remote endpoints',
       { retryable: false },
     );
   }
 
   for (const param of parsed.searchParams.keys()) {
-    if (SECRET_QUERY_PARAMS.has(param.toLowerCase())) {
+    if (
+      SECRET_QUERY_PARAM_RE.test(param) ||
+      SECRET_QUERY_SUFFIX_RE.test(param)
+    ) {
       throw new LlmError(
         'INVALID_CONFIG',
         `Provider URL must not include sensitive query parameter "${param}"`,
         { retryable: false },
       );
     }
+  }
+
+  if (urlContainsApiKey(parsed, apiKey)) {
+    throw new LlmError(
+      'INVALID_CONFIG',
+      'Provider URL must not embed the API key in path, query, or hash',
+      { retryable: false },
+    );
   }
 
   return parsed;
@@ -446,7 +588,7 @@ function isLocalModelTarget(
   ) {
     return true;
   }
-  return isLoopbackHost(parsedUrl.hostname);
+  return isLocalOrLanHost(parsedUrl.hostname);
 }
 
 export function parseRetryAfterMs(value: string | null): number | undefined {
@@ -472,7 +614,8 @@ export function createHttpLlmError(
   parsedUrl: URL,
 ): LlmError {
   const provider = target.providerId ?? target.wire;
-  const redactedBody = redactSecrets(bodyText.trim(), [target.apiKey]).slice(
+  const secrets = collectTargetSecrets(target);
+  const redactedBody = redactSecrets(bodyText.trim(), secrets).slice(
     0,
     MAX_ERROR_BODY_CHARS,
   );
@@ -531,6 +674,85 @@ export function createHttpLlmError(
   );
 }
 
+export async function readBoundedResponseText(
+  response: Response,
+  maxBytes = DEFAULT_MAX_ERROR_BODY_BYTES,
+): Promise<string> {
+  if (!response.body) {
+    return '';
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let truncated = false;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      const remaining = maxBytes - totalBytes;
+      if (value.byteLength >= remaining) {
+        chunks.push(value.subarray(0, remaining));
+        totalBytes += remaining;
+        truncated = value.byteLength > remaining;
+        break;
+      }
+      chunks.push(value);
+      totalBytes += value.byteLength;
+    }
+  } catch {
+    return '';
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore cancel errors on closed error stream
+    }
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0) return '';
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const decoded = new TextDecoder().decode(merged);
+  return truncated ? `${decoded}…` : decoded;
+}
+
+export interface OutputBudget {
+  consume(textChunk: string): void;
+  readonly usedBytes: number;
+}
+
+export function createOutputBudget(
+  maxBytes = DEFAULT_MAX_STREAM_OUTPUT_BYTES,
+  provider?: string,
+): OutputBudget {
+  const encoder = new TextEncoder();
+  let usedBytes = 0;
+  return {
+    get usedBytes() {
+      return usedBytes;
+    },
+    consume(textChunk: string) {
+      if (!textChunk) return;
+      usedBytes += encoder.encode(textChunk).byteLength;
+      if (usedBytes > maxBytes) {
+        throw new LlmError(
+          'STREAM_PARSE_ERROR',
+          `Stream output exceeded maximum allowed size (${maxBytes} bytes)`,
+          { retryable: false, provider },
+        );
+      }
+    },
+  };
+}
+
 export function isAbortError(err: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
   if (err instanceof LlmError && err.code === 'ABORTED') return true;
@@ -546,6 +768,7 @@ export interface SseRequestOptions {
   target: LlmProviderTarget;
   signal?: AbortSignal;
   maxBufferSize?: number;
+  maxStreamBytes?: number;
 }
 
 export async function* openSseEventStream(
@@ -553,6 +776,7 @@ export async function* openSseEventStream(
 ): AsyncGenerator<EventSourceMessage, void, void> {
   const { target, signal } = options;
   const provider = target.providerId ?? target.wire;
+  const secrets = collectTargetSecrets(target);
 
   if (!target.model || target.model.trim().length === 0) {
     throw new LlmError('INVALID_CONFIG', 'Provider model is required', {
@@ -568,7 +792,7 @@ export async function* openSseEventStream(
     });
   }
 
-  const validatedUrl = validateProviderUrl(options.url);
+  const validatedUrl = validateProviderUrl(options.url, target.apiKey);
   const safeHeaders = validateHeaders(options.headers);
 
   let response: Response;
@@ -587,7 +811,7 @@ export async function* openSseEventStream(
         provider,
       });
     }
-    const message = redactSecrets(getErrorMessage(err), [target.apiKey]);
+    const message = redactSecrets(getErrorMessage(err), secrets);
     throw new LlmError('NETWORK_ERROR', `Network request failed: ${message}`, {
       retryable: true,
       provider,
@@ -595,12 +819,7 @@ export async function* openSseEventStream(
   }
 
   if (!response.ok) {
-    let errorBody = '';
-    try {
-      errorBody = await response.text();
-    } catch {
-      errorBody = '';
-    }
+    const errorBody = await readBoundedResponseText(response);
     throw createHttpLlmError(
       response.status,
       errorBody,
@@ -627,6 +846,10 @@ export async function* openSseEventStream(
       }),
     );
 
+  const maxRawSseBytes = options.maxStreamBytes ?? MAX_STREAM_RAW_SSE_BYTES;
+  const encoder = new TextEncoder();
+  let rawSseBytes = 0;
+
   const reader = eventStream.getReader();
   const onAbort = () => {
     void reader.cancel().catch(() => {});
@@ -642,8 +865,22 @@ export async function* openSseEventStream(
         });
       }
       const { value, done } = await reader.read();
+      if (signal?.aborted) {
+        throw new LlmError('ABORTED', 'Request aborted', {
+          retryable: false,
+          provider,
+        });
+      }
       if (done) break;
       if (value) {
+        rawSseBytes += encoder.encode(value.data).byteLength;
+        if (rawSseBytes > maxRawSseBytes) {
+          throw new LlmError(
+            'STREAM_PARSE_ERROR',
+            `SSE stream exceeded maximum allowed size (${maxRawSseBytes} bytes)`,
+            { retryable: false, provider },
+          );
+        }
         yield value;
       }
     }
@@ -658,14 +895,14 @@ export async function* openSseEventStream(
       throw err;
     }
     if (err instanceof ParseError) {
-      const message = redactSecrets(getErrorMessage(err), [target.apiKey]);
+      const message = redactSecrets(getErrorMessage(err), secrets);
       throw new LlmError(
         'STREAM_PARSE_ERROR',
         `Malformed SSE stream: ${message}`,
         { retryable: false, provider },
       );
     }
-    const message = redactSecrets(getErrorMessage(err), [target.apiKey]);
+    const message = redactSecrets(getErrorMessage(err), secrets);
     throw new LlmError('NETWORK_ERROR', `Stream read failed: ${message}`, {
       retryable: true,
       provider,

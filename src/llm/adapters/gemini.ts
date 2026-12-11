@@ -1,4 +1,6 @@
 import {
+  collectTargetSecrets,
+  createOutputBudget,
   getErrorMessage,
   LlmError,
   type LlmFinishReason,
@@ -46,8 +48,12 @@ interface GeminiStreamChunk {
   };
 }
 
-function resolveGeminiEndpointUrl(baseUrl: string, model: string): string {
-  const validated = validateProviderUrl(baseUrl);
+function resolveGeminiEndpointUrl(
+  baseUrl: string,
+  model: string,
+  apiKey?: string,
+): string {
+  const validated = validateProviderUrl(baseUrl, apiKey);
   const cleanModel = model.trim().replace(/^models\//, '');
   const encodedModel = encodeURIComponent(cleanModel);
   const normalizedPath = validated.pathname.replace(/\/+$/, '');
@@ -204,7 +210,13 @@ export async function* streamGemini(
 ): AsyncGenerator<LlmStreamEvent, LlmResponse, void> {
   const { target, messages, tools, temperature, maxTokens, signal } = request;
   const provider = target.providerId ?? target.wire;
-  const endpointUrl = resolveGeminiEndpointUrl(target.baseUrl, target.model);
+  const secrets = collectTargetSecrets(target);
+  const budget = createOutputBudget(request.maxOutputBytes, provider);
+  const endpointUrl = resolveGeminiEndpointUrl(
+    target.baseUrl,
+    target.model,
+    target.apiKey,
+  );
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -265,7 +277,7 @@ export async function* streamGemini(
     try {
       chunk = JSON.parse(rawData) as GeminiStreamChunk;
     } catch (err) {
-      const msg = redactSecrets(getErrorMessage(err), [target.apiKey]);
+      const msg = redactSecrets(getErrorMessage(err), secrets);
       throw new LlmError(
         'STREAM_PARSE_ERROR',
         `Invalid Gemini SSE JSON chunk: ${msg}`,
@@ -280,11 +292,10 @@ export async function* streamGemini(
         errStatus === 'RESOURCE_EXHAUSTED' ||
         errStatus === 'UNAVAILABLE' ||
         errStatus === 'INTERNAL';
-      throw new LlmError(
-        'PROVIDER_ERROR',
-        redactSecrets(rawErrMsg, [target.apiKey]),
-        { retryable, provider },
-      );
+      throw new LlmError('PROVIDER_ERROR', redactSecrets(rawErrMsg, secrets), {
+        retryable,
+        provider,
+      });
     }
 
     if (chunk.usageMetadata) {
@@ -319,9 +330,11 @@ export async function* streamGemini(
         typeof part.text === 'string' &&
         part.text.length > 0
       ) {
+        budget.consume(part.text);
         reasoning += part.text;
         yield { type: 'reasoning_delta', text: part.text };
       } else if (typeof part.text === 'string' && part.text.length > 0) {
+        budget.consume(part.text);
         text += part.text;
         yield { type: 'text_delta', text: part.text };
       } else if (part.functionCall) {
@@ -329,6 +342,7 @@ export async function* streamGemini(
         const id = part.functionCall.id ?? `gemini_call_${idx}`;
         const name = part.functionCall.name ?? '';
         const argumentsJson = JSON.stringify(part.functionCall.args ?? {});
+        budget.consume(argumentsJson);
         const toolCall: LlmToolCall = { id, name, argumentsJson };
         toolCalls.push(toolCall);
 

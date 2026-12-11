@@ -1,4 +1,6 @@
 import {
+  collectTargetSecrets,
+  createOutputBudget,
   getErrorMessage,
   LlmError,
   type LlmFinishReason,
@@ -51,8 +53,8 @@ interface OpenAiChatChunk {
   } | null;
 }
 
-function resolveChatEndpointUrl(baseUrl: string): string {
-  const validated = validateProviderUrl(baseUrl);
+function resolveChatEndpointUrl(baseUrl: string, apiKey?: string): string {
+  const validated = validateProviderUrl(baseUrl, apiKey);
   const normalizedPath = validated.pathname.replace(/\/+$/, '');
   if (!normalizedPath.endsWith('/chat/completions')) {
     validated.pathname = `${normalizedPath}/chat/completions`;
@@ -142,7 +144,9 @@ export async function* streamOpenAiChat(
 ): AsyncGenerator<LlmStreamEvent, LlmResponse, void> {
   const { target, messages, tools, temperature, maxTokens, signal } = request;
   const provider = target.providerId ?? target.wire;
-  const endpointUrl = resolveChatEndpointUrl(target.baseUrl);
+  const secrets = collectTargetSecrets(target);
+  const budget = createOutputBudget(request.maxOutputBytes, provider);
+  const endpointUrl = resolveChatEndpointUrl(target.baseUrl, target.apiKey);
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -201,7 +205,7 @@ export async function* streamOpenAiChat(
     try {
       chunk = JSON.parse(rawData) as OpenAiChatChunk;
     } catch (err) {
-      const msg = redactSecrets(getErrorMessage(err), [target.apiKey]);
+      const msg = redactSecrets(getErrorMessage(err), secrets);
       throw new LlmError(
         'STREAM_PARSE_ERROR',
         `Invalid OpenAI Chat SSE JSON chunk: ${msg}`,
@@ -212,7 +216,7 @@ export async function* streamOpenAiChat(
     if (chunk.error) {
       const errMsg = redactSecrets(
         chunk.error.message ?? 'Provider stream error',
-        [target.apiKey],
+        secrets,
       );
       const retryable =
         chunk.error.type === 'server_error' ||
@@ -256,11 +260,13 @@ export async function* streamOpenAiChat(
 
     const reasoningChunk = delta.reasoning_content ?? delta.reasoning;
     if (typeof reasoningChunk === 'string' && reasoningChunk.length > 0) {
+      budget.consume(reasoningChunk);
       reasoning += reasoningChunk;
       yield { type: 'reasoning_delta', text: reasoningChunk };
     }
 
     if (typeof delta.content === 'string' && delta.content.length > 0) {
+      budget.consume(delta.content);
       text += delta.content;
       yield { type: 'text_delta', text: delta.content };
     }
@@ -298,6 +304,7 @@ export async function* streamOpenAiChat(
 
         const argsDelta = tcDelta.function?.arguments;
         if (typeof argsDelta === 'string' && argsDelta.length > 0) {
+          budget.consume(argsDelta);
           entry.args += argsDelta;
           yield {
             type: 'tool_call_delta',

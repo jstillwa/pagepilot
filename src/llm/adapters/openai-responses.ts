@@ -1,4 +1,6 @@
 import {
+  collectTargetSecrets,
+  createOutputBudget,
   getErrorMessage,
   LlmError,
   type LlmFinishReason,
@@ -58,8 +60,8 @@ interface TrackedToolCall {
   done: boolean;
 }
 
-function resolveResponsesEndpointUrl(baseUrl: string): string {
-  const validated = validateProviderUrl(baseUrl);
+function resolveResponsesEndpointUrl(baseUrl: string, apiKey?: string): string {
+  const validated = validateProviderUrl(baseUrl, apiKey);
   const normalizedPath = validated.pathname.replace(/\/+$/, '');
   if (!normalizedPath.endsWith('/responses')) {
     validated.pathname = `${normalizedPath}/responses`;
@@ -141,7 +143,12 @@ export async function* streamOpenAiResponses(
 ): AsyncGenerator<LlmStreamEvent, LlmResponse, void> {
   const { target, messages, tools, temperature, maxTokens, signal } = request;
   const provider = target.providerId ?? target.wire;
-  const endpointUrl = resolveResponsesEndpointUrl(target.baseUrl);
+  const secrets = collectTargetSecrets(target);
+  const budget = createOutputBudget(request.maxOutputBytes, provider);
+  const endpointUrl = resolveResponsesEndpointUrl(
+    target.baseUrl,
+    target.apiKey,
+  );
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -218,7 +225,7 @@ export async function* streamOpenAiResponses(
     try {
       payload = JSON.parse(rawData) as ResponsesEventPayload;
     } catch (err) {
-      const msg = redactSecrets(getErrorMessage(err), [target.apiKey]);
+      const msg = redactSecrets(getErrorMessage(err), secrets);
       throw new LlmError(
         'STREAM_PARSE_ERROR',
         `Invalid OpenAI Responses SSE JSON event: ${msg}`,
@@ -237,15 +244,15 @@ export async function* streamOpenAiResponses(
       const errType = payload.error?.type ?? payload.response?.error?.type;
       const retryable =
         errType === 'server_error' || errType === 'rate_limit_error';
-      throw new LlmError(
-        'PROVIDER_ERROR',
-        redactSecrets(rawErrMsg, [target.apiKey]),
-        { retryable, provider },
-      );
+      throw new LlmError('PROVIDER_ERROR', redactSecrets(rawErrMsg, secrets), {
+        retryable,
+        provider,
+      });
     }
 
     if (eventType === 'response.output_text.delta') {
       if (typeof payload.delta === 'string' && payload.delta.length > 0) {
+        budget.consume(payload.delta);
         text += payload.delta;
         yield { type: 'text_delta', text: payload.delta };
       }
@@ -257,6 +264,7 @@ export async function* streamOpenAiResponses(
       eventType === 'response.reasoning_text.delta'
     ) {
       if (typeof payload.delta === 'string' && payload.delta.length > 0) {
+        budget.consume(payload.delta);
         reasoning += payload.delta;
         yield { type: 'reasoning_delta', text: payload.delta };
       }
@@ -289,6 +297,7 @@ export async function* streamOpenAiResponses(
           typeof payload.item.arguments === 'string' &&
           payload.item.arguments.length > 0
         ) {
+          budget.consume(payload.item.arguments);
           entry.args += payload.item.arguments;
           yield {
             type: 'tool_call_delta',
@@ -326,6 +335,7 @@ export async function* streamOpenAiResponses(
         };
       }
       if (typeof payload.delta === 'string' && payload.delta.length > 0) {
+        budget.consume(payload.delta);
         entry.args += payload.delta;
         yield {
           type: 'tool_call_delta',
@@ -345,6 +355,7 @@ export async function* streamOpenAiResponses(
         entry.args.length === 0 &&
         payload.arguments.length > 0
       ) {
+        budget.consume(payload.arguments);
         entry.args = payload.arguments;
         yield {
           type: 'tool_call_delta',
@@ -358,8 +369,28 @@ export async function* streamOpenAiResponses(
 
     if (eventType === 'response.output_item.done' && payload.item) {
       if (payload.item.type === 'function_call') {
-        const entry = findEntry(payload.item.id, payload.output_index);
-        if (entry && !entry.done) {
+        let entry = findEntry(payload.item.id, payload.output_index);
+        if (!entry) {
+          const outputIndex = payload.output_index ?? entries.length;
+          const callIndex = entries.length;
+          const id =
+            payload.item.call_id ?? payload.item.id ?? `call_${outputIndex}`;
+          const name = payload.item.name ?? '';
+          entry = {
+            index: callIndex,
+            itemId: payload.item.id,
+            id,
+            name,
+            args: '',
+            started: true,
+            done: false,
+          };
+          entries.push(entry);
+          if (payload.item.id) byItemId.set(payload.item.id, entry);
+          byOutputIndex.set(outputIndex, entry);
+          yield { type: 'tool_call_start', index: callIndex, id, name };
+        }
+        if (!entry.done) {
           if (payload.item.call_id) entry.id = payload.item.call_id;
           if (payload.item.name) entry.name = payload.item.name;
           if (
@@ -367,7 +398,14 @@ export async function* streamOpenAiResponses(
             entry.args.length === 0 &&
             payload.item.arguments.length > 0
           ) {
+            budget.consume(payload.item.arguments);
             entry.args = payload.item.arguments;
+            yield {
+              type: 'tool_call_delta',
+              index: entry.index,
+              id: entry.id,
+              argumentsDelta: payload.item.arguments,
+            };
           }
           entry.done = true;
           const toolCall: LlmToolCall = {
@@ -387,6 +425,7 @@ export async function* streamOpenAiResponses(
           .filter((s) => s.length > 0)
           .join('\n');
         if (summaryText.length > 0) {
+          budget.consume(summaryText);
           reasoning += summaryText;
           yield { type: 'reasoning_delta', text: summaryText };
         }

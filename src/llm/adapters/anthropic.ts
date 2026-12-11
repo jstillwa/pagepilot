@@ -1,4 +1,6 @@
 import {
+  collectTargetSecrets,
+  createOutputBudget,
   getErrorMessage,
   LlmError,
   type LlmFinishReason,
@@ -63,8 +65,8 @@ interface TrackedAnthropicToolCall {
 const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
 const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
 
-function resolveAnthropicEndpointUrl(baseUrl: string): string {
-  const validated = validateProviderUrl(baseUrl);
+function resolveAnthropicEndpointUrl(baseUrl: string, apiKey?: string): string {
+  const validated = validateProviderUrl(baseUrl, apiKey);
   const normalizedPath = validated.pathname.replace(/\/+$/, '');
   if (normalizedPath.endsWith('/messages')) {
     return validated.href;
@@ -189,7 +191,12 @@ export async function* streamAnthropic(
 ): AsyncGenerator<LlmStreamEvent, LlmResponse, void> {
   const { target, messages, tools, temperature, maxTokens, signal } = request;
   const provider = target.providerId ?? target.wire;
-  const endpointUrl = resolveAnthropicEndpointUrl(target.baseUrl);
+  const secrets = collectTargetSecrets(target);
+  const budget = createOutputBudget(request.maxOutputBytes, provider);
+  const endpointUrl = resolveAnthropicEndpointUrl(
+    target.baseUrl,
+    target.apiKey,
+  );
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -249,7 +256,7 @@ export async function* streamAnthropic(
     try {
       payload = JSON.parse(rawData) as AnthropicStreamPayload;
     } catch (err) {
-      const msg = redactSecrets(getErrorMessage(err), [target.apiKey]);
+      const msg = redactSecrets(getErrorMessage(err), secrets);
       throw new LlmError(
         'STREAM_PARSE_ERROR',
         `Invalid Anthropic SSE JSON event: ${msg}`,
@@ -268,11 +275,10 @@ export async function* streamAnthropic(
         errType === 'overloaded_error' ||
         errType === 'rate_limit_error' ||
         errType === 'api_error';
-      throw new LlmError(
-        'PROVIDER_ERROR',
-        redactSecrets(rawErrMsg, [target.apiKey]),
-        { retryable, provider },
-      );
+      throw new LlmError('PROVIDER_ERROR', redactSecrets(rawErrMsg, secrets), {
+        retryable,
+        provider,
+      });
     }
 
     if (eventType === 'message_start') {
@@ -295,6 +301,7 @@ export async function* streamAnthropic(
         typeof block.text === 'string' &&
         block.text.length > 0
       ) {
+        budget.consume(block.text);
         text += block.text;
         yield { type: 'text_delta', text: block.text };
       } else if (
@@ -302,6 +309,7 @@ export async function* streamAnthropic(
         typeof block.thinking === 'string' &&
         block.thinking.length > 0
       ) {
+        budget.consume(block.thinking);
         reasoning += block.thinking;
         yield { type: 'reasoning_delta', text: block.thinking };
       } else if (block.type === 'tool_use') {
@@ -332,6 +340,7 @@ export async function* streamAnthropic(
         typeof delta.text === 'string' &&
         delta.text.length > 0
       ) {
+        budget.consume(delta.text);
         text += delta.text;
         yield { type: 'text_delta', text: delta.text };
       } else if (
@@ -339,6 +348,7 @@ export async function* streamAnthropic(
         typeof delta.thinking === 'string' &&
         delta.thinking.length > 0
       ) {
+        budget.consume(delta.thinking);
         reasoning += delta.thinking;
         yield { type: 'reasoning_delta', text: delta.thinking };
       } else if (
@@ -348,6 +358,7 @@ export async function* streamAnthropic(
       ) {
         const entry = toolCallsByBlockIndex.get(blockIndex);
         if (entry) {
+          budget.consume(delta.partial_json);
           entry.args += delta.partial_json;
           yield {
             type: 'tool_call_delta',
@@ -369,7 +380,9 @@ export async function* streamAnthropic(
           entry.fallbackInput &&
           Object.keys(entry.fallbackInput).length > 0
         ) {
-          entry.args = JSON.stringify(entry.fallbackInput);
+          const fallbackJson = JSON.stringify(entry.fallbackInput);
+          budget.consume(fallbackJson);
+          entry.args = fallbackJson;
         }
         entry.done = true;
         const toolCall: LlmToolCall = {
@@ -411,6 +424,15 @@ export async function* streamAnthropic(
 
   const toolCalls: LlmToolCall[] = [];
   for (const entry of orderedToolCalls) {
+    if (
+      entry.args.trim() === '' &&
+      entry.fallbackInput &&
+      Object.keys(entry.fallbackInput).length > 0
+    ) {
+      const fallbackJson = JSON.stringify(entry.fallbackInput);
+      budget.consume(fallbackJson);
+      entry.args = fallbackJson;
+    }
     const toolCall: LlmToolCall = {
       id: entry.id,
       name: entry.name,

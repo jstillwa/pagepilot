@@ -471,6 +471,46 @@ describe('WS-3 4-wire SSE adapters', () => {
     expect(received).toEqual(['Hello ']);
   });
 
+  it('aborts with LlmError(ABORTED) and zero done events when AbortSignal fires asynchronously while reader.read() is pending', async () => {
+    const controller = new AbortController();
+    const { response, push } = createControlledSseResponse(() => {
+      push('data: {"choices":[{"delta":{"content":"Partial "}}]}\n\n');
+    });
+
+    globalThis.fetch = vi.fn(async () => response) as typeof fetch;
+
+    const eventTypes: string[] = [];
+    const receivedText: string[] = [];
+
+    const streamPromise = (async () => {
+      for await (const event of streamLlm({
+        target: {
+          wire: 'openai-chat',
+          baseUrl: 'https://api.openai.com/v1',
+          model: 'gpt-5-mini',
+          apiKey: 'sk-test-async-abort',
+        },
+        messages: [{ role: 'user', content: 'Slow stream' }],
+        signal: controller.signal,
+      })) {
+        eventTypes.push(event.type);
+        if (event.type === 'text_delta') {
+          receivedText.push(event.text);
+          // Fire abort asynchronously after consumer loops back into blocked reader.read()
+          setTimeout(() => controller.abort(), 15);
+        }
+      }
+    })();
+
+    await expect(streamPromise).rejects.toMatchObject({
+      name: 'LlmError',
+      code: 'ABORTED',
+      retryable: false,
+    });
+    expect(receivedText).toEqual(['Partial ']);
+    expect(eventTypes).not.toContain('done');
+  });
+
   it('maps HTTP 401/403/429/5xx errors with retryability, Retry-After, secret redaction, and Ollama 403 hint', async () => {
     // 401 fatal + secret redaction
     globalThis.fetch = vi.fn(
@@ -637,5 +677,65 @@ describe('WS-3 4-wire SSE adapters', () => {
       { id: 'call_b', name: 'click', argumentsJson: '{"ref":"f0_e5"}' },
     ]);
     expect(response.finishReason).toBe('tool_calls');
+  });
+
+  it('openai-responses: handles output_item.done for function_call with no prior added/delta event', async () => {
+    const ssePayload = [
+      'event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_direct","type":"function_call","call_id":"call_direct_1","name":"click","arguments":"{\\"ref\\":\\"f0_e8\\"}"}}\n\n',
+      'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+    ].join('');
+
+    globalThis.fetch = vi.fn(async () =>
+      createChunkedSseResponse(ssePayload, [32, 64]),
+    ) as typeof fetch;
+
+    const events = await collectEvents(
+      streamLlm({
+        target: {
+          wire: 'openai-responses',
+          baseUrl: 'https://api.openai.com/v1',
+          model: 'gpt-5-mini',
+          apiKey: 'sk-resp-direct',
+        },
+        messages: [{ role: 'user', content: 'Click' }],
+      }),
+    );
+
+    const done = events.find((e) => e.type === 'done');
+    expect(done?.type).toBe('done');
+    if (done?.type === 'done') {
+      expect(done.response.toolCalls).toEqual([
+        {
+          id: 'call_direct_1',
+          name: 'click',
+          argumentsJson: '{"ref":"f0_e8"}',
+        },
+      ]);
+    }
+  });
+
+  it('anthropic: preserves fallbackInput on post-loop flush if stream closes before content_block_stop', async () => {
+    const ssePayload = [
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_fb","name":"click","input":{"ref":"f0_e7"}}}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}\n\n',
+    ].join('');
+
+    globalThis.fetch = vi.fn(async () =>
+      createChunkedSseResponse(ssePayload, [24, 24]),
+    ) as typeof fetch;
+
+    const response = await completeLlm({
+      target: {
+        wire: 'anthropic',
+        baseUrl: 'https://api.anthropic.com',
+        model: 'claude-sonnet-4-5',
+        apiKey: 'sk-ant-fallback',
+      },
+      messages: [{ role: 'user', content: 'Click' }],
+    });
+
+    expect(response.toolCalls).toEqual([
+      { id: 'toolu_fb', name: 'click', argumentsJson: '{"ref":"f0_e7"}' },
+    ]);
   });
 });
