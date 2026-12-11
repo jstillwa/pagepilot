@@ -688,6 +688,70 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
     expect(status.locked).toBe(true);
   });
 
+  it('rolls back storage.session when local.set fails during locked vault -> session or locked vault -> vault', async () => {
+    const store = new VaultStore();
+    await store.initializeVault('locked-rollback-pass');
+    await store.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'sk-must-not-remain-in-session',
+    });
+    await store.lock();
+
+    const beforeCiphertext =
+      await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+
+    const originalSet = fakeBrowser.storage.local.set.bind(
+      fakeBrowser.storage.local,
+    );
+    const localSetSpy = vi
+      .spyOn(fakeBrowser.storage.local, 'set')
+      .mockImplementation(async (items) => {
+        if (Object.hasOwn(items, VAULT_META_KEY)) {
+          throw new Error('local.set failed');
+        }
+        return originalSet(items);
+      });
+
+    await expect(
+      store.setMode('session', {
+        preserveCredentials: true,
+        passphrase: 'locked-rollback-pass',
+      }),
+    ).rejects.toThrow('local.set failed');
+
+    expect((await store.getStatus()).locked).toBe(true);
+    let sessionDump = await fakeBrowser.storage.session.get(null);
+    expect(sessionDump[VAULT_SESSION_KEY]).toBeUndefined();
+    expect(JSON.stringify(sessionDump)).not.toContain(
+      'sk-must-not-remain-in-session',
+    );
+
+    await expect(
+      store.setMode('vault', {
+        preserveCredentials: true,
+        passphrase: 'locked-rollback-pass',
+      }),
+    ).rejects.toThrow('local.set failed');
+
+    expect((await store.getStatus()).locked).toBe(true);
+    sessionDump = await fakeBrowser.storage.session.get(null);
+    expect(sessionDump[VAULT_SESSION_KEY]).toBeUndefined();
+    expect(JSON.stringify(sessionDump)).not.toContain(
+      'sk-must-not-remain-in-session',
+    );
+
+    localSetSpy.mockRestore();
+
+    const afterLocal = await fakeBrowser.storage.local.get([
+      VAULT_CIPHERTEXT_KEY,
+      VAULT_META_KEY,
+    ]);
+    expect(afterLocal[VAULT_CIPHERTEXT_KEY]).toEqual(
+      beforeCiphertext[VAULT_CIPHERTEXT_KEY],
+    );
+    expect(afterLocal[VAULT_META_KEY]).toMatchObject({ mode: 'vault' });
+  });
+
   it('notifies onStatusChanged subscribers and unsubscribes cleanly', async () => {
     const store = new VaultStore();
     const listener = vi.fn();

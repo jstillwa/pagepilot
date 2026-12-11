@@ -326,18 +326,32 @@ export async function commitModeStorage(
     return;
   }
 
+  const priorSessionData = await readVaultData(session, VAULT_SESSION_KEY);
   await writeSessionVaultData(session, normalized);
-  await atomicSetAndBestEffortRemove(
-    local,
-    {
-      [VAULT_CIPHERTEXT_KEY]: params.ciphertext ?? null,
-      [VAULT_CONVENIENCE_KEY]: null,
-      [VAULT_META_KEY]: meta,
-    },
-    params.mode === 'session'
-      ? [VAULT_CIPHERTEXT_KEY, VAULT_CONVENIENCE_KEY]
-      : VAULT_CONVENIENCE_KEY,
-  );
+  try {
+    await atomicSetAndBestEffortRemove(
+      local,
+      {
+        [VAULT_CIPHERTEXT_KEY]: params.ciphertext ?? null,
+        [VAULT_CONVENIENCE_KEY]: null,
+        [VAULT_META_KEY]: meta,
+      },
+      params.mode === 'session'
+        ? [VAULT_CIPHERTEXT_KEY, VAULT_CONVENIENCE_KEY]
+        : VAULT_CONVENIENCE_KEY,
+    );
+  } catch (err) {
+    try {
+      if (priorSessionData) {
+        await writeSessionVaultData(session, priorSessionData);
+      } else {
+        await session.remove(VAULT_SESSION_KEY);
+      }
+    } catch {
+      // Preserve original local write error if session rollback also fails.
+    }
+    throw err;
+  }
   await scheduleVaultAutoLock(params.autoLockMinutes);
 }
 
