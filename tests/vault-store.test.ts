@@ -1,0 +1,213 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fakeBrowser } from 'wxt/testing/fake-browser';
+import { VaultWrongPassphraseError } from '../src/vault/crypto';
+import {
+  VAULT_AUTOLOCK_ALARM,
+  VAULT_CIPHERTEXT_KEY,
+  VAULT_CONVENIENCE_KEY,
+  VAULT_META_KEY,
+  VAULT_SESSION_KEY,
+  VaultLockedError,
+  VaultOptInRequiredError,
+  VaultReauthRequiredError,
+  VaultStore,
+} from '../src/vault/vault-store';
+
+describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
+  let syncSetSpy: ReturnType<typeof vi.spyOn>;
+  let syncRemoveSpy: ReturnType<typeof vi.spyOn>;
+  let syncClearSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    fakeBrowser.reset();
+    syncSetSpy = vi.spyOn(fakeBrowser.storage.sync, 'set');
+    syncRemoveSpy = vi.spyOn(fakeBrowser.storage.sync, 'remove');
+    syncClearSpy = vi.spyOn(fakeBrowser.storage.sync, 'clear');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    expect(syncSetSpy).not.toHaveBeenCalled();
+    expect(syncRemoveSpy).not.toHaveBeenCalled();
+    expect(syncClearSpy).not.toHaveBeenCalled();
+  });
+
+  it('encrypts secrets at rest in storage.local and caches decrypted keys only in storage.session', async () => {
+    const store = new VaultStore();
+    await store.initializeVault('master-pass-1');
+
+    await store.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'sk-live-secret-999',
+    });
+
+    const localDump = await fakeBrowser.storage.local.get(null);
+    const sessionDump = await fakeBrowser.storage.session.get(null);
+
+    expect(JSON.stringify(localDump)).not.toContain('sk-live-secret-999');
+    expect(localDump[VAULT_CIPHERTEXT_KEY]).toBeDefined();
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeUndefined();
+    expect(localDump[VAULT_META_KEY]).toMatchObject({ mode: 'vault' });
+
+    expect(JSON.stringify(sessionDump)).toContain('sk-live-secret-999');
+    expect(sessionDump[VAULT_SESSION_KEY]).toBeDefined();
+
+    await store.lock();
+    const afterLockSession = await fakeBrowser.storage.session.get(null);
+    expect(afterLockSession[VAULT_SESSION_KEY]).toBeUndefined();
+    await expect(
+      store.getCredential('openai-responses'),
+    ).rejects.toBeInstanceOf(VaultLockedError);
+
+    await expect(store.unlock('wrong-pass')).rejects.toBeInstanceOf(
+      VaultWrongPassphraseError,
+    );
+
+    await store.unlock('master-pass-1');
+    const restored = await store.getCredential('openai-responses');
+    expect(restored?.apiKey).toBe('sk-live-secret-999');
+  });
+
+  it('requires passphrase re-auth for writes after fresh instance reload while unlocked', async () => {
+    const store1 = new VaultStore();
+    await store1.initializeVault('panel-pass');
+    await store1.setCredential({
+      providerId: 'anthropic',
+      apiKey: 'sk-ant-1',
+    });
+
+    // Simulate Side Panel reload: storage.session still has unlocked cache,
+    // but in-memory non-extractable CryptoKey is gone.
+    const store2 = new VaultStore();
+    const cred = await store2.getCredential('anthropic');
+    expect(cred?.apiKey).toBe('sk-ant-1');
+
+    await expect(
+      store2.setCredential({ providerId: 'gemini', apiKey: 'AIza-test' }),
+    ).rejects.toBeInstanceOf(VaultReauthRequiredError);
+
+    await store2.setCredential(
+      { providerId: 'gemini', apiKey: 'AIza-test' },
+      { passphrase: 'panel-pass' },
+    );
+    expect((await store2.getCredential('gemini'))?.apiKey).toBe('AIza-test');
+  });
+
+  it('supports session-only mode with zero credentials or ciphertext in storage.local', async () => {
+    const store = new VaultStore();
+    await store.setMode('session');
+
+    await store.setCredential({
+      providerId: 'openrouter',
+      apiKey: 'sk-or-ephemeral',
+    });
+
+    const localDump = await fakeBrowser.storage.local.get(null);
+    expect(localDump[VAULT_CIPHERTEXT_KEY]).toBeUndefined();
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeUndefined();
+    expect(JSON.stringify(localDump)).not.toContain('sk-or-ephemeral');
+
+    expect((await store.getCredential('openrouter'))?.apiKey).toBe(
+      'sk-or-ephemeral',
+    );
+
+    await store.lock();
+    const status = await store.getStatus();
+    expect(status.mode).toBe('session');
+    expect(status.locked).toBe(true);
+    expect(status.providerIds).toEqual([]);
+  });
+
+  it('requires explicit opt-in for convenience mode and sets TRUSTED_CONTEXTS access level', async () => {
+    const setAccessLevelSpy = vi
+      .spyOn(fakeBrowser.storage.local, 'setAccessLevel')
+      .mockResolvedValue(undefined);
+
+    const store = new VaultStore();
+    await expect(store.setMode('convenience')).rejects.toBeInstanceOf(
+      VaultOptInRequiredError,
+    );
+
+    await store.setMode('convenience', { explicitOptIn: true });
+    expect(setAccessLevelSpy).toHaveBeenCalledWith({
+      accessLevel: 'TRUSTED_CONTEXTS',
+    });
+
+    await store.setCredential({
+      providerId: 'ollama',
+      apiKey: '',
+      baseUrl: 'http://localhost:11434/v1',
+    });
+
+    const localDump = await fakeBrowser.storage.local.get(null);
+    const sessionDump = await fakeBrowser.storage.session.get(null);
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeDefined();
+    expect(sessionDump[VAULT_SESSION_KEY]).toBeUndefined();
+    expect((await store.getCredential('ollama'))?.baseUrl).toBe(
+      'http://localhost:11434/v1',
+    );
+  });
+
+  it('clears storage.session when auto-lock alarm fires', async () => {
+    const store = new VaultStore();
+    await store.setAutoLockMinutes(5);
+    await store.initializeVault('alarm-pass');
+    await store.setCredential({
+      providerId: 'openai-chat',
+      apiKey: 'sk-autolock-test',
+    });
+
+    const alarm = await fakeBrowser.alarms.get(VAULT_AUTOLOCK_ALARM);
+    expect(alarm?.name).toBe(VAULT_AUTOLOCK_ALARM);
+
+    const unsubscribe = store.registerAutoLockListener();
+    try {
+      await fakeBrowser.alarms.onAlarm.trigger({
+        name: VAULT_AUTOLOCK_ALARM,
+        scheduledTime: Date.now(),
+        persistAcrossSessions: false,
+      });
+      // Allow async listener promise to settle
+      await vi.waitFor(async () => {
+        const sessionDump = await fakeBrowser.storage.session.get(null);
+        expect(sessionDump[VAULT_SESSION_KEY]).toBeUndefined();
+      });
+
+      const status = await store.getStatus();
+      expect(status.locked).toBe(true);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('changes passphrase cleanly and rejects old passphrase afterward', async () => {
+    const store = new VaultStore();
+    await store.initializeVault('old-pass');
+    await store.setCredential({
+      providerId: 'anthropic',
+      apiKey: 'sk-ant-rotate',
+    });
+
+    await store.changePassphrase('old-pass', 'new-pass');
+    await store.lock();
+
+    await expect(store.unlock('old-pass')).rejects.toBeInstanceOf(
+      VaultWrongPassphraseError,
+    );
+    await store.unlock('new-pass');
+    expect((await store.getCredential('anthropic'))?.apiKey).toBe(
+      'sk-ant-rotate',
+    );
+  });
+
+  it('guards against prototype-pollution providerIds', async () => {
+    const store = new VaultStore();
+    await store.setMode('session');
+    await expect(
+      store.setCredential({ providerId: '__proto__', apiKey: 'bad' }),
+    ).rejects.toThrow();
+    await expect(
+      store.setCredential({ providerId: 'constructor', apiKey: 'bad' }),
+    ).rejects.toThrow();
+  });
+});
