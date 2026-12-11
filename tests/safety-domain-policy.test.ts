@@ -118,6 +118,38 @@ describe('WS-5 domain-policy (INV-006)', () => {
       const local = canonicalizeUrl('http://127.0.0.1:11434/v1');
       expect(local.ok).toBe(true);
     });
+
+    it('normalizes IPv4-mapped/compatible IPv6 and rejects unspecified IPv6 [::]', () => {
+      const unspecified = canonicalizeUrl('http://[::]/');
+      expect(unspecified.ok).toBe(false);
+      if (!unspecified.ok) {
+        expect(unspecified.reason).toBe('MALFORMED_URL');
+      }
+
+      const mappedZero = canonicalizeUrl('http://[::ffff:0.0.0.0]/');
+      expect(mappedZero.ok).toBe(false);
+      if (!mappedZero.ok) {
+        expect(mappedZero.reason).toBe('MALFORMED_URL');
+      }
+
+      const mappedMetadata = evaluateDomainPolicy(
+        'http://[::ffff:169.254.169.254]/latest/meta-data/',
+      );
+      expect(mappedMetadata.allowed).toBe(false);
+      expect(mappedMetadata.reason).toBe('GUARDLIST_BLOCKED');
+
+      const mappedHexMetadata = evaluateDomainPolicy(
+        'http://[::ffff:a9fe:a9fe]/latest/meta-data/',
+      );
+      expect(mappedHexMetadata.allowed).toBe(false);
+      expect(mappedHexMetadata.reason).toBe('GUARDLIST_BLOCKED');
+
+      const compatMetadata = evaluateDomainPolicy(
+        'http://[::169.254.169.254]/latest/meta-data/',
+      );
+      expect(compatMetadata.allowed).toBe(false);
+      expect(compatMetadata.reason).toBe('GUARDLIST_BLOCKED');
+    });
   });
 
   describe('allowlist, blocklist, and default guardlist', () => {

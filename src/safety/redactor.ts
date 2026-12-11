@@ -205,6 +205,27 @@ function redactSearchParamsString(rawParams: string): string {
   return changed ? params.toString() : rawParams;
 }
 
+function redactFragment(hash: string): string {
+  if (!hash.startsWith('#')) {
+    return hash;
+  }
+  const body = hash.slice(1);
+  if (!body) {
+    return '';
+  }
+  const qIdx = body.indexOf('?');
+  if (qIdx !== -1) {
+    const routePart = body.slice(0, qIdx);
+    const queryPart = body.slice(qIdx + 1);
+    const redactedQuery = redactSearchParamsString(queryPart);
+    return `#${routePart}?${redactedQuery}`;
+  }
+  if (body.includes('=')) {
+    return `#${redactSearchParamsString(body)}`;
+  }
+  return hash;
+}
+
 export function redactUrl(rawUrl: string): string {
   if (typeof rawUrl !== 'string' || rawUrl.length === 0) {
     return rawUrl;
@@ -220,34 +241,28 @@ export function redactUrl(rawUrl: string): string {
         parsed.searchParams.set(key, 'REDACTED');
       }
     }
-    if (parsed.hash.startsWith('#') && parsed.hash.includes('=')) {
-      const hashBody = parsed.hash.slice(1);
-      const redactedHash = redactSearchParamsString(hashBody);
-      parsed.hash = redactedHash ? `#${redactedHash}` : '';
+    if (parsed.hash.startsWith('#')) {
+      parsed.hash = redactFragment(parsed.hash);
     }
     return parsed.href;
   } catch {
-    const hashIdx = rawUrl.indexOf('#');
-    const beforeHash = hashIdx === -1 ? rawUrl : rawUrl.slice(0, hashIdx);
-    const hashPart = hashIdx === -1 ? undefined : rawUrl.slice(hashIdx + 1);
-    const queryIdx = beforeHash.indexOf('?');
-    const base = queryIdx === -1 ? beforeHash : beforeHash.slice(0, queryIdx);
-    const queryPart =
-      queryIdx === -1 ? undefined : beforeHash.slice(queryIdx + 1);
-    const redactedQuery =
-      queryPart !== undefined ? redactSearchParamsString(queryPart) : undefined;
-    const redactedHash = hashPart?.includes('=')
-      ? redactSearchParamsString(hashPart)
-      : hashPart;
-
-    let out = base;
-    if (redactedQuery !== undefined) {
-      out += `?${redactedQuery}`;
+    if (rawUrl.startsWith('/') && !rawUrl.startsWith('//')) {
+      try {
+        const parsedRel = new URL(rawUrl, 'https://relative.invalid');
+        for (const key of [...parsedRel.searchParams.keys()]) {
+          if (isSensitiveQueryParam(key)) {
+            parsedRel.searchParams.set(key, 'REDACTED');
+          }
+        }
+        if (parsedRel.hash.startsWith('#')) {
+          parsedRel.hash = redactFragment(parsedRel.hash);
+        }
+        return `${parsedRel.pathname}${parsedRel.search}${parsedRel.hash}`;
+      } catch {
+        return '[REDACTED:URL]';
+      }
     }
-    if (redactedHash !== undefined) {
-      out += `#${redactedHash}`;
-    }
-    return out;
+    return '[REDACTED:URL]';
   }
 }
 
@@ -341,6 +356,23 @@ function extractValidRect(el: SnapshotElement): BoundingRect | null {
   return null;
 }
 
+const INLINE_SECRET_ASSIGNMENT_RE =
+  /\b(password|passwd|passphrase|passcode|pin|secret|token|otp|totp|cvv|cvc|csc|api[_ -]?key|code)\s*(?:is|:|=)\s*([^\s,;]+)/gi;
+
+function scrubSensitiveMetadataText(
+  raw: string,
+  capturedSecrets: readonly string[],
+): string {
+  let scrubbed = raw;
+  for (const secret of capturedSecrets) {
+    if (secret.length > 0 && scrubbed.includes(secret)) {
+      scrubbed = scrubbed.replaceAll(secret, '[REDACTED]');
+    }
+  }
+  scrubbed = scrubbed.replace(INLINE_SECRET_ASSIGNMENT_RE, '$1: [REDACTED]');
+  return redactText(scrubbed);
+}
+
 function redactSnapshotElement(
   el: SnapshotElement,
   rects: SensitiveRect[],
@@ -348,10 +380,13 @@ function redactSnapshotElement(
   let count = 0;
   const fieldReason = classifySensitiveElement(el);
   const copy: Record<string, unknown> = { ...el };
+  const capturedSecrets: string[] = [];
 
   if (fieldReason) {
     for (const valKey of ['value', 'text', 'textContent', 'defaultValue']) {
-      if (typeof copy[valKey] === 'string' && copy[valKey] !== '') {
+      const rawVal = copy[valKey];
+      if (typeof rawVal === 'string' && rawVal !== '') {
+        capturedSecrets.push(rawVal);
         copy[valKey] = '[REDACTED]';
         count += 1;
       }
@@ -371,7 +406,9 @@ function redactSnapshotElement(
   ]) {
     const raw = copy[textKey];
     if (typeof raw === 'string' && raw !== '[REDACTED]') {
-      const scrubbed = redactText(raw);
+      const scrubbed = fieldReason
+        ? scrubSensitiveMetadataText(raw, capturedSecrets)
+        : redactText(raw);
       if (scrubbed !== raw) {
         copy[textKey] = scrubbed;
         count += 1;
@@ -461,9 +498,105 @@ const URL_KEY_NAMES = new Set([
   'frameurl',
 ]);
 
-function redactUnknownValue(value: unknown, keyHint?: string): unknown {
+const SENSITIVE_OBJECT_ID_KEYS = new Set([
+  'name',
+  'nameattr',
+  'id',
+  'idattr',
+  'field',
+  'fieldname',
+  'key',
+  'label',
+  'arialabel',
+  'accessiblename',
+  'placeholder',
+  'title',
+  'param',
+  'paramname',
+]);
+
+const SENSITIVE_SIBLING_VALUE_KEYS = new Set([
+  'value',
+  'readback',
+  'defaultvalue',
+  'text',
+  'textcontent',
+  'inputvalue',
+  'previousvalue',
+  'newvalue',
+  'typedtext',
+  'secretvalue',
+  'content',
+  'data',
+  'accessiblename',
+  'arialabel',
+  'title',
+  'placeholder',
+]);
+
+function hasSensitiveObjectContext(obj: Record<string, unknown>): boolean {
+  const rawInputType = obj.inputType ?? obj.type;
+  if (typeof rawInputType === 'string') {
+    const lowerType = rawInputType.toLowerCase();
+    if (
+      lowerType === 'password' ||
+      lowerType === 'hidden' ||
+      lowerType === 'file'
+    ) {
+      return true;
+    }
+  }
+
+  if (typeof obj.autocomplete === 'string') {
+    const lowerAuto = obj.autocomplete.toLowerCase();
+    if (
+      lowerAuto === 'one-time-code' ||
+      lowerAuto.endsWith('-password') ||
+      lowerAuto.startsWith('cc-')
+    ) {
+      return true;
+    }
+  }
+
+  for (const [k, v] of Object.entries(obj)) {
+    if (
+      typeof v === 'string' &&
+      SENSITIVE_OBJECT_ID_KEYS.has(k.toLowerCase()) &&
+      isSecretFieldName(v)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function collectObjectCapturedSecrets(obj: Record<string, unknown>): string[] {
+  const secrets: string[] = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (
+      typeof v === 'string' &&
+      v.length > 0 &&
+      (k === 'value' ||
+        k === 'readback' ||
+        k === 'defaultValue' ||
+        k === 'text' ||
+        k === 'textContent')
+    ) {
+      secrets.push(v);
+    }
+  }
+  return secrets;
+}
+
+function redactUnknownValue(
+  value: unknown,
+  keyHint?: string,
+  ancestors: WeakSet<object> = new WeakSet(),
+  forceRedact = false,
+): unknown {
   if (typeof value === 'string') {
-    if (keyHint && isSecretFieldName(keyHint)) {
+    if (forceRedact || (keyHint && isSecretFieldName(keyHint))) {
       return '[REDACTED]';
     }
     if (
@@ -475,22 +608,59 @@ function redactUnknownValue(value: unknown, keyHint?: string): unknown {
     return redactText(value);
   }
 
-  if (Array.isArray(value)) {
-    return value.map((item) => redactUnknownValue(item));
+  if (value === null || typeof value !== 'object') {
+    return value;
   }
 
-  if (value !== null && typeof value === 'object') {
+  if (ancestors.has(value)) {
+    return '[Circular]';
+  }
+
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) =>
+        redactUnknownValue(item, undefined, ancestors, forceRedact),
+      );
+    }
+
     if (keyHint && isSecretFieldName(keyHint)) {
       return '[REDACTED]';
     }
+
+    const record = value as Record<string, unknown>;
+    const sensitiveCtx = forceRedact || hasSensitiveObjectContext(record);
+    const capturedSecrets = sensitiveCtx
+      ? collectObjectCapturedSecrets(record)
+      : [];
+
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      out[k] = redactUnknownValue(v, k);
+    for (const [k, v] of Object.entries(record)) {
+      const lowerKey = k.toLowerCase();
+      const isSiblingValueKey = SENSITIVE_SIBLING_VALUE_KEYS.has(lowerKey);
+      if (sensitiveCtx && isSiblingValueKey) {
+        if (typeof v === 'string') {
+          if (
+            lowerKey === 'accessiblename' ||
+            lowerKey === 'arialabel' ||
+            lowerKey === 'title' ||
+            lowerKey === 'placeholder'
+          ) {
+            out[k] = scrubSensitiveMetadataText(v, capturedSecrets);
+          } else {
+            out[k] = '[REDACTED]';
+          }
+          continue;
+        }
+        out[k] = redactUnknownValue(v, k, ancestors, true);
+        continue;
+      }
+      out[k] = redactUnknownValue(v, k, ancestors, forceRedact);
     }
     return out;
+  } finally {
+    ancestors.delete(value);
   }
-
-  return value;
 }
 
 export function redactReceipt<T>(receipt: T): T {

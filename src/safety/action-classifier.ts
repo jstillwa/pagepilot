@@ -259,14 +259,20 @@ export function classifyAction(
   const resolvedFormAction = resolveUrlAgainstPage(meta.formAction, pageUrl);
   const targetPath = safePathname(targetUrl ?? resolvedFormAction);
 
+  const isButtonOrSubmitControl =
+    tagName === 'button' ||
+    role === 'button' ||
+    (tagName === 'input' && (inputType === 'submit' || inputType === 'button'));
+
+  const isActivationKey =
+    request.key === 'Enter' ||
+    (request.key === ' ' &&
+      (isButtonOrSubmitControl || meta.isSubmitControl === true));
+
   const isSubmitOrActivation =
     meta.isSubmitControl === true ||
-    (action === 'click' &&
-      (tagName === 'button' ||
-        role === 'button' ||
-        (tagName === 'input' &&
-          (inputType === 'submit' || inputType === 'button')))) ||
-    (action === 'press_key' && request.key === 'Enter');
+    (action === 'click' && isButtonOrSubmitControl) ||
+    (action === 'press_key' && isActivationKey);
 
   // --- TAKEOVER checks (highest risk) ---
   if (meta.isFileSystemPicker) {
@@ -363,16 +369,27 @@ export function classifyAction(
   }
 
   const pageOrigin = safeCanonicalOrigin(pageUrl);
-  const destinationOrigin = safeCanonicalOrigin(targetUrl);
+  const isFormSubmitNavigation =
+    isSubmitOrActivation && resolvedFormAction !== undefined;
+  const destinationUrl = isFormSubmitNavigation
+    ? (targetUrl ?? resolvedFormAction)
+    : targetUrl;
+  const destinationOrigin = safeCanonicalOrigin(destinationUrl);
   const isNavigationIntent =
     action === 'navigate' ||
     action === 'manage_tabs' ||
-    (action === 'click' && (tagName === 'a' || role === 'link'));
+    (action === 'click' && (tagName === 'a' || role === 'link')) ||
+    isFormSubmitNavigation;
+  const hasExplicitDisallowedScheme =
+    destinationUrl !== undefined &&
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(destinationUrl.trim()) &&
+    destinationOrigin === null;
   if (
     isNavigationIntent &&
-    pageOrigin !== null &&
-    destinationOrigin !== null &&
-    pageOrigin !== destinationOrigin
+    (hasExplicitDisallowedScheme ||
+      (pageOrigin !== null &&
+        destinationOrigin !== null &&
+        pageOrigin !== destinationOrigin))
   ) {
     confirmReasons.add('CROSS_ORIGIN_NAVIGATION');
   }

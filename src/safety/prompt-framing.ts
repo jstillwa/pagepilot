@@ -46,6 +46,7 @@ export class PromptFramer {
   readonly nonce: string;
   readonly openTagPrefix: string;
   readonly closeDelimiter: string;
+  private readonly nonceRe: RegExp;
 
   constructor(nonce: string = generateSessionNonce()) {
     if (!/^[a-f0-9]{32,}$/i.test(nonce)) {
@@ -56,6 +57,7 @@ export class PromptFramer {
     this.nonce = nonce;
     this.openTagPrefix = `<<<UNTRUSTED_PAGE_DATA_${this.nonce}`;
     this.closeDelimiter = `<<<END_UNTRUSTED_PAGE_DATA_${this.nonce}>>>`;
+    this.nonceRe = new RegExp(this.nonce, 'gi');
   }
 
   private sanitizeUntrustedBody(
@@ -75,7 +77,7 @@ export class PromptFramer {
       DELIMITER_LOOKALIKE_RE,
       '[UNTRUSTED_DELIMITER_STRIPPED]',
     );
-    content = content.replaceAll(this.nonce, '[NONCE_REDACTED]');
+    content = content.replace(this.nonceRe, '[NONCE_REDACTED]');
     return content;
   }
 

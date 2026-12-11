@@ -96,6 +96,10 @@ export function buildSessionDnrRules(
     ruleIdEnd?: number;
   } = {},
 ): Browser.declarativeNetRequest.Rule[] {
+  if (!options.tabIds || options.tabIds.length === 0) {
+    return [];
+  }
+
   const ruleIdStart = options.ruleIdStart ?? DEFAULT_DNR_RULE_ID_START;
   const ruleIdEnd = options.ruleIdEnd ?? DEFAULT_DNR_RULE_ID_END;
   let nextId = ruleIdStart;
@@ -109,10 +113,10 @@ export function buildSessionDnrRules(
     return nextId++;
   };
 
-  const tabScope: Partial<Browser.declarativeNetRequest.RuleCondition> =
-    options.tabIds && options.tabIds.length > 0
-      ? { tabIds: [...options.tabIds] }
-      : { excludedTabIds: [-1] };
+  const tabScope: Pick<Browser.declarativeNetRequest.RuleCondition, 'tabIds'> =
+    {
+      tabIds: [...options.tabIds],
+    };
 
   const resourceTypes = [...ENFORCED_RESOURCE_TYPES];
   const rules: Browser.declarativeNetRequest.Rule[] = [];
@@ -363,12 +367,22 @@ export class DnrPolicyManager {
   }
 
   async activate(): Promise<void> {
-    await this.applyRules();
-    if (!this.listenerAttached) {
-      this.webNavigationOnCommitted.addListener(this.handleCommitted);
-      this.listenerAttached = true;
+    if (this.tabIds.length === 0) {
+      throw new Error(
+        'DnrPolicyManager.activate() requires at least one explicit tabId',
+      );
     }
-    this.active = true;
+    await this.applyRules();
+    try {
+      if (!this.listenerAttached) {
+        this.webNavigationOnCommitted.addListener(this.handleCommitted);
+        this.listenerAttached = true;
+      }
+      this.active = true;
+    } catch (error) {
+      await this.deactivate().catch(() => {});
+      throw error;
+    }
   }
 
   async updatePolicy(
@@ -429,6 +443,27 @@ export class DnrPolicyManager {
       await this.dnr.updateSessionRules({ removeRuleIds });
     }
   }
+}
+
+export async function cleanupStaleManagedDnrRules(
+  options: {
+    readonly ruleIdStart?: number;
+    readonly ruleIdEnd?: number;
+    readonly dnr?: DnrApiAdapter;
+  } = {},
+): Promise<number[]> {
+  const ruleIdStart = options.ruleIdStart ?? DEFAULT_DNR_RULE_ID_START;
+  const ruleIdEnd = options.ruleIdEnd ?? DEFAULT_DNR_RULE_ID_END;
+  const dnr = options.dnr ?? wxtBrowser.declarativeNetRequest;
+  const existing = await dnr.getSessionRules();
+  const removeRuleIds = existing
+    .filter((rule) => rule.id >= ruleIdStart && rule.id <= ruleIdEnd)
+    .map((rule) => rule.id);
+
+  if (removeRuleIds.length > 0) {
+    await dnr.updateSessionRules({ removeRuleIds });
+  }
+  return removeRuleIds;
 }
 
 export async function withDnrSession<T>(

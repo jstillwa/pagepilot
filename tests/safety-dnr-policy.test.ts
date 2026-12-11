@@ -3,6 +3,7 @@ import type { Browser } from 'wxt/browser';
 import { fakeBrowser } from 'wxt/testing/fake-browser';
 import {
   buildSessionDnrRules,
+  cleanupStaleManagedDnrRules,
   DEFAULT_DNR_RULE_ID_START,
   DnrPolicyManager,
   withDnrSession,
@@ -67,11 +68,79 @@ describe('WS-5 dnr-policy (INV-006)', () => {
     expect(blockRule?.priority).toBe(30);
   });
 
-  it('excludes TAB_ID_NONE (-1) when tabIds are omitted so extension API calls stay unblocked', () => {
-    const rules = buildSessionDnrRules({ allowlist: ['example.com'] });
-    for (const rule of rules) {
-      expect(rule.condition.excludedTabIds).toEqual([-1]);
-    }
+  it('never installs unscoped all-tabs catch-all rules when tabIds are omitted or empty', async () => {
+    expect(buildSessionDnrRules({ allowlist: ['example.com'] })).toEqual([]);
+    expect(
+      buildSessionDnrRules({ allowlist: ['example.com'] }, { tabIds: [] }),
+    ).toEqual([]);
+
+    const { dnr, getRules } = createInMemoryDnr();
+    const manager = new DnrPolicyManager(
+      { allowlist: ['example.com'] },
+      {
+        dnr,
+        webNavigationOnCommitted: fakeBrowser.webNavigation.onCommitted,
+        tabs: { update: vi.fn(async () => ({})) },
+      },
+    );
+    await expect(manager.activate()).rejects.toThrow(/explicit tabId/i);
+    expect(getRules()).toEqual([]);
+  });
+
+  it('rolls back DNR rules if activate() fails after installing rules, and cleans up stale managed rules on startup', async () => {
+    const unrelatedRule: Browser.declarativeNetRequest.Rule = {
+      id: 1,
+      priority: 1,
+      action: { type: 'allow' },
+      condition: { urlFilter: 'http://localhost:11434/*' },
+    };
+    const { dnr, getRules } = createInMemoryDnr([unrelatedRule]);
+
+    const failingNav = {
+      addListener: () => {
+        throw new Error('listener unavailable');
+      },
+      removeListener: vi.fn(),
+    };
+
+    await expect(
+      withDnrSession(
+        { allowlist: ['example.com'] },
+        {
+          tabIds: [12],
+          dnr,
+          webNavigationOnCommitted: failingNav,
+          tabs: { update: vi.fn(async () => ({})) },
+        },
+        async () => 'never reached',
+      ),
+    ).rejects.toThrow('listener unavailable');
+
+    expect(getRules()).toEqual([unrelatedRule]);
+
+    // Startup crash recovery helper removes stale managed rules only
+    await dnr.updateSessionRules({
+      addRules: [
+        {
+          id: DEFAULT_DNR_RULE_ID_START,
+          priority: 1,
+          action: { type: 'block' },
+          condition: { urlFilter: '*' },
+        },
+        {
+          id: DEFAULT_DNR_RULE_ID_START + 2,
+          priority: 10,
+          action: { type: 'allow' },
+          condition: { requestDomains: ['example.com'] },
+        },
+      ],
+    });
+    const removed = await cleanupStaleManagedDnrRules({ dnr });
+    expect(removed).toEqual([
+      DEFAULT_DNR_RULE_ID_START,
+      DEFAULT_DNR_RULE_ID_START + 2,
+    ]);
+    expect(getRules()).toEqual([unrelatedRule]);
   });
 
   it('manages session rule installation, policy updates, and clean teardown without touching unrelated rules', async () => {

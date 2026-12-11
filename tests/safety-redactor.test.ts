@@ -41,6 +41,22 @@ describe('WS-5 redactor (INV-007)', () => {
     expect(scrubbed).toContain('token=REDACTED');
     expect(scrubbed).toContain('api_key=REDACTED');
     expect(scrubbed).toContain('access_token=REDACTED');
+
+    // Hash-router query params and malformed URL fallback
+    const hashRouter =
+      'https://app.example/#/callback?code=synthetic-secret&tab=profile';
+    const scrubbedHash = redactUrl(hashRouter);
+    expect(scrubbedHash).toBe(
+      'https://app.example/#/callback?code=REDACTED&tab=profile',
+    );
+    expect(scrubbedHash).not.toContain('synthetic-secret');
+
+    const malformedWithCreds =
+      'http://alice:synthetic-secret@example.com:bad/path?token=abc';
+    const scrubbedMalformed = redactUrl(malformedWithCreds);
+    expect(scrubbedMalformed).toBe('[REDACTED:URL]');
+    expect(scrubbedMalformed).not.toContain('synthetic-secret');
+    expect(scrubbedMalformed).not.toContain('alice');
   });
 
   it('redacts password/hidden/file/OTP/cc-*/secret-named snapshot fields and emits bounding rects for screenshot masking', () => {
@@ -134,6 +150,27 @@ describe('WS-5 redactor (INV-007)', () => {
       ['f0_e6', 'secret_field'],
       ['f0_e7', 'luhn_card_number'],
     ]);
+
+    // Regression: sensitive node text metadata (ariaLabel/accessibleName/placeholder/title)
+    // must also scrub literal sensitive values while emitting SensitiveRect
+    const leakedMeta = redactSnapshot({
+      ref: 'f0_e9',
+      tagName: 'input',
+      inputType: 'password',
+      value: 'synthetic-secret-123',
+      ariaLabel: 'Password is synthetic-secret-123',
+      title: 'synthetic-secret-123',
+      placeholder: 'Enter password: synthetic-secret-123',
+      rect: { x: 0, y: 0, width: 100, height: 20 },
+    });
+    expect(leakedMeta.redacted.value).toBe('[REDACTED]');
+    expect(leakedMeta.redacted.ariaLabel).not.toContain('synthetic-secret-123');
+    expect(leakedMeta.redacted.title).toBe('[REDACTED]');
+    expect(leakedMeta.redacted.placeholder).not.toContain(
+      'synthetic-secret-123',
+    );
+    expect(leakedMeta.sensitiveRects).toHaveLength(1);
+    expect(leakedMeta.sensitiveRects[0]?.reason).toBe('password_field');
   });
 
   it('redacts receipts and log payloads recursively without mutating inputs', () => {
@@ -163,5 +200,34 @@ describe('WS-5 redactor (INV-007)', () => {
     }
 
     expect(receipt.nested.secret).toBe('top-secret');
+  });
+
+  it('redacts sibling value/readback fields on password/secret-named objects and handles circular references', () => {
+    const siblingReceipt = redactReceipt({
+      inputType: 'password',
+      name: 'password',
+      value: 'synthetic-secret-123',
+      readback: {
+        name: 'token',
+        value: 'synthetic-token-456',
+      },
+      hashUrl: 'https://app.example/#/callback?code=synthetic-oauth-code',
+      malformedUrl: 'http://alice:synthetic-secret@example.com:bad/path',
+    });
+    expect(siblingReceipt.value).toBe('[REDACTED]');
+    expect(siblingReceipt.readback.value).toBe('[REDACTED]');
+    expect(siblingReceipt.hashUrl).toBe(
+      'https://app.example/#/callback?code=REDACTED',
+    );
+    expect(siblingReceipt.malformedUrl).toBe('[REDACTED:URL]');
+
+    const circular: Record<string, unknown> = {
+      name: 'apiKey',
+      value: 'super-secret-value',
+    };
+    circular.self = circular;
+    const scrubbedCircular = redactLogPayload(circular);
+    expect(scrubbedCircular.value).toBe('[REDACTED]');
+    expect(scrubbedCircular.self).toBe('[Circular]');
   });
 });

@@ -215,6 +215,54 @@ describe('WS-5 action-classifier & TOCTOU (INV-005)', () => {
       { action: 'click' },
     );
     expect(sameOriginLink.level).toBe('allow');
+
+    // Regression: Cross-origin GET form submission MUST require confirmation
+    const crossOriginGetForm = classifyAction(
+      {
+        ref: 'f0_e36',
+        tagName: 'button',
+        role: 'button',
+        accessibleName: 'Continue',
+        isSubmitControl: true,
+        formMethod: 'GET',
+        formAction: 'https://evil.example/collect',
+        pageUrl: 'https://shop.example/cart',
+      },
+      { action: 'click' },
+    );
+    expect(crossOriginGetForm.level).toBe('confirm');
+    expect(crossOriginGetForm.reasons).toContain('CROSS_ORIGIN_NAVIGATION');
+
+    // Regression: Same-origin GET form submission stays allow
+    const sameOriginGetForm = classifyAction(
+      {
+        ref: 'f0_e37',
+        tagName: 'button',
+        role: 'button',
+        accessibleName: 'Next step',
+        isSubmitControl: true,
+        formMethod: 'GET',
+        formAction: '/cart/step-2',
+        pageUrl: 'https://shop.example/cart',
+      },
+      { action: 'click' },
+    );
+    expect(sameOriginGetForm.level).toBe('allow');
+
+    // Regression: Space key (' ') on button control counts as activation
+    const spaceDeleteBtn = classifyAction(
+      {
+        ref: 'f0_e38',
+        tagName: 'button',
+        role: 'button',
+        accessibleName: 'Update settings',
+        formMethod: 'POST',
+        pageUrl: 'https://app.example/settings',
+      },
+      { action: 'press_key', key: ' ' },
+    );
+    expect(spaceDeleteBtn.level).toBe('confirm');
+    expect(spaceDeleteBtn.reasons).toContain('PUBLISH_OR_SUBMIT');
   });
 
   it('aborts with TARGET_CHANGED on TOCTOU mutation ("Preview" -> "Pay now", formAction drift, fingerprint drift, missing node)', () => {

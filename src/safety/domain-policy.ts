@@ -135,6 +135,19 @@ const CONTROL_OR_INVISIBLE_RE =
 
 const RAW_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 
+const EMBEDDED_IPV4_IN_IPV6_RE =
+  /^\[::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i;
+
+function normalizeIpv6Host(canonicalHost: string): string {
+  const match = EMBEDDED_IPV4_IN_IPV6_RE.exec(canonicalHost);
+  if (!match) {
+    return canonicalHost;
+  }
+  const hi = Number.parseInt(match[1] ?? '0', 16);
+  const lo = Number.parseInt(match[2] ?? '0', 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 function extractRawAuthorityHost(trimmed: string): string | null {
   const schemeMatch = RAW_SCHEME_RE.exec(trimmed);
   if (!schemeMatch) {
@@ -321,7 +334,15 @@ export function canonicalizeUrl(rawUrl: string): CanonicalizeOutcome {
     };
   }
 
-  const strippedHost = parsed.hostname.replace(/\.+$/, '').toLowerCase();
+  let strippedHost = parsed.hostname.replace(/\.+$/, '').toLowerCase();
+  if (strippedHost === '[::]') {
+    return {
+      ok: false,
+      reason: 'MALFORMED_URL',
+      detail: 'Unspecified IPv6 host "[::]" is rejected',
+    };
+  }
+  strippedHost = normalizeIpv6Host(strippedHost);
   if (
     strippedHost.length === 0 ||
     strippedHost.startsWith('.') ||
@@ -386,8 +407,15 @@ export function canonicalizeDomain(rawDomain: string): string | null {
     if (url.port !== '') {
       return null;
     }
-    const normalized = url.hostname.replace(/\.+$/, '').toLowerCase();
-    return normalized || null;
+    let normalized = url.hostname.replace(/\.+$/, '').toLowerCase();
+    if (normalized === '[::]') {
+      return null;
+    }
+    normalized = normalizeIpv6Host(normalized);
+    if (!normalized || normalized === '0.0.0.0') {
+      return null;
+    }
+    return normalized;
   } catch {
     return null;
   }
