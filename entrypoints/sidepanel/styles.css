@@ -159,6 +159,11 @@ a:focus-visible,
   color: #ffffff;
 }
 
+.mode-toggle .mode-btn-active:focus-visible,
+.mode-toggle .mode-btn-act-active:focus-visible {
+  outline-color: #ffffff;
+}
+
 .tab-pill-group {
   display: flex;
   align-items: center;

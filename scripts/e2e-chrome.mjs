@@ -252,12 +252,26 @@ async function startXvfbIfNeeded(resources) {
   );
   resources.xvfbProc = xvfb;
 
+  let spawnError = null;
+  xvfb.on('error', (err) => {
+    spawnError = err;
+  });
+
   try {
-    await waitFor(() => existsSync(`/tmp/.X11-unix/X${displayNum}`), {
-      timeoutMs: 8000,
-      intervalMs: 100,
-      label: `Xvfb socket ${display}`,
-    });
+    await waitFor(
+      () => {
+        if (spawnError) throw spawnError;
+        if (xvfb.exitCode !== null) {
+          throw new Error(`Xvfb exited prematurely with code ${xvfb.exitCode}`);
+        }
+        return existsSync(`/tmp/.X11-unix/X${displayNum}`);
+      },
+      {
+        timeoutMs: 8000,
+        intervalMs: 100,
+        label: `Xvfb socket ${display}`,
+      },
+    );
   } catch (err) {
     await killAndWait(xvfb);
     resources.xvfbProc = null;
@@ -411,7 +425,10 @@ async function launchChrome(display, userDataDir, initialUrl, resources) {
   let stderr = '';
   try {
     const wsUrl = await new Promise((resolve, reject) => {
+      let settled = false;
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         reject(
           new Error(
             `Timed out waiting for Chrome DevTools WS. stderr:\n${stderr}`,
@@ -419,15 +436,25 @@ async function launchChrome(display, userDataDir, initialUrl, resources) {
         );
       }, 20_000);
 
+      chrome.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(`Failed to spawn Chrome: ${err.message}`));
+      });
+
       chrome.stderr.on('data', (chunk) => {
         stderr += chunk.toString();
         const match = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr);
-        if (match?.[1]) {
+        if (match?.[1] && !settled) {
+          settled = true;
           clearTimeout(timer);
           resolve(match[1]);
         }
       });
       chrome.on('exit', (code) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         reject(
           new Error(
@@ -614,12 +641,14 @@ async function main() {
     );
 
     const pillText = await waitFor(
-      () =>
-        cdp.eval(
+      async () => {
+        const text = await cdp.eval(
           spSid,
           'document.querySelector("[data-testid=\\"active-tab-pill\\"]")?.textContent',
-        ),
-      { label: 'active tab pill' },
+        );
+        return text?.includes('127.0.0.1') ? text : null;
+      },
+      { label: 'active tab pill (127.0.0.1)' },
     );
     assert(
       pillText.includes('127.0.0.1'),

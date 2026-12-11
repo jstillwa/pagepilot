@@ -1335,6 +1335,7 @@ describe('WS-7 Preact Side Panel UI', () => {
       expect(getByTestId(container, 'panel-shell').hasAttribute('inert')).toBe(
         false,
       );
+      expect(document.activeElement).toBe(openBtn);
     });
 
     // Verify run_aborted closes unresolved HITL cards and clears tool_pending spinners

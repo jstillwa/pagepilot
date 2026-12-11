@@ -511,6 +511,8 @@ export function App({
       void refreshVaultStatus();
     } else {
       shell.removeAttribute('inert');
+      settingsTriggerRef.current?.focus();
+      settingsTriggerRef.current = null;
     }
   }, [settingsOpen, refreshVaultStatus]);
 
@@ -758,12 +760,6 @@ export function App({
 
   const handleCloseSettings = useCallback(() => {
     setSettingsOpen(false);
-    const trigger = settingsTriggerRef.current;
-    if (trigger && typeof trigger.focus === 'function') {
-      queueMicrotask(() => {
-        trigger.focus();
-      });
-    }
   }, []);
 
   const handleModeChange = async (nextMode: AgentMode) => {
