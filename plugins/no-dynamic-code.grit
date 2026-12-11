@@ -1,0 +1,7 @@
+or {
+  `eval($...)` as $match,
+  `new Function($...)` as $match,
+  `Function($...)` as $match
+} where {
+  register_diagnostic(span=$match, message="Dynamic code evaluation is banned (INV-002). Avoid eval(), Function(), and new Function().")
+}

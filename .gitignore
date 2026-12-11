@@ -1,0 +1,14 @@
+node_modules/
+.output/
+.wxt/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+*.log
+.DS_Store
+*.zip
+*.xpi
+*.crx
