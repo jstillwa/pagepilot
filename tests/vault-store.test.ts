@@ -412,6 +412,43 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
     );
   });
 
+  it('preserves VAULT_CIPHERTEXT_KEY when local.set(VAULT_META_KEY) fails during vault -> session setMode', async () => {
+    const store = new VaultStore();
+    await store.initializeVault('vault-keep-pass');
+    await store.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'sk-vault-survives',
+    });
+
+    const originalSet = fakeBrowser.storage.local.set.bind(
+      fakeBrowser.storage.local,
+    );
+    const localSetSpy = vi
+      .spyOn(fakeBrowser.storage.local, 'set')
+      .mockImplementation(async (items) => {
+        if (Object.hasOwn(items, VAULT_META_KEY)) {
+          throw new Error('meta write rejected');
+        }
+        return originalSet(items);
+      });
+
+    await expect(
+      store.setMode('session', { preserveCredentials: true }),
+    ).rejects.toThrow('meta write rejected');
+
+    localSetSpy.mockRestore();
+
+    expect((await store.getStatus()).mode).toBe('vault');
+    const localDump = await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+    expect(localDump[VAULT_CIPHERTEXT_KEY]).toBeDefined();
+
+    await store.lock();
+    await store.unlock('vault-keep-pass');
+    expect((await store.getCredential('openai-responses'))?.apiKey).toBe(
+      'sk-vault-survives',
+    );
+  });
+
   it('guards against prototype-pollution providerIds', async () => {
     const store = new VaultStore();
     await store.setMode('session');
