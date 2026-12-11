@@ -1,6 +1,3 @@
-import { runChromiumE2E } from './e2e-chromium.mjs';
+import { runE2ECli } from './e2e.mjs';
 
-runChromiumE2E('edge').catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+runE2ECli('edge');
