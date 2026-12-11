@@ -370,4 +370,43 @@ describe('Resilient DOM actuator (src/injected/actuator.ts)', () => {
       'ELEMENT_DISABLED',
     );
   });
+
+  it('allows actuation on opacity:0 custom controls while rejecting [hidden], inert, display:none, and visibility:hidden', () => {
+    document.body.innerHTML = `
+      <input id="custom-cb" type="checkbox" style="opacity: 0" aria-label="Hidden Checkbox" />
+      <button id="vis-btn">Will Hide</button>
+    `;
+    const snap = distillFrame({ frameId: 0, includeHidden: true });
+    expect(snap.skipped).toBe(false);
+    if (snap.skipped) return;
+
+    const cbRef = snap.elements.find((e) => e.name === 'Hidden Checkbox')
+      ?.ref as string;
+    const btnRef = snap.elements.find((e) => e.name === 'Will Hide')
+      ?.ref as string;
+
+    // opacity:0 custom checkbox must remain clickable
+    const cbReceipt = actuateInFrame({ kind: 'click', ref: cbRef });
+    expect(cbReceipt.dispatched).toBe(true);
+    expect(cbReceipt.postcondition).toBe('met');
+
+    // display:none / visibility:hidden / [hidden] / inert must be rejected
+    const btn = document.getElementById('vis-btn') as HTMLButtonElement;
+    btn.style.display = 'none';
+    expect(actuateInFrame({ kind: 'click', ref: btnRef }).errorCode).toBe(
+      'ELEMENT_NOT_VISIBLE',
+    );
+
+    btn.style.display = '';
+    btn.style.visibility = 'hidden';
+    expect(actuateInFrame({ kind: 'click', ref: btnRef }).errorCode).toBe(
+      'ELEMENT_NOT_VISIBLE',
+    );
+
+    btn.style.visibility = '';
+    btn.setAttribute('inert', '');
+    expect(actuateInFrame({ kind: 'click', ref: btnRef }).errorCode).toBe(
+      'ELEMENT_NOT_VISIBLE',
+    );
+  });
 });

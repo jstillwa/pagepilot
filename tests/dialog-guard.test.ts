@@ -98,4 +98,22 @@ describe('world:MAIN dialog guard (src/injected/dialog-guard.ts)', () => {
     expect(host.confirm('Proceed?')).toBe(true);
     expect(origConfirm).toHaveBeenCalledWith('Proceed?');
   });
+
+  it('stores guard state via non-enumerable Symbol.for, scrubs inline secret assignments, and restores descriptors on uninstall', () => {
+    const descBefore = Object.getOwnPropertyDescriptor(host, 'confirm');
+    installDialogGuard();
+
+    expect(Object.keys(host)).not.toContain('__byokDialogGuard');
+    expect(Object.getOwnPropertyNames(host)).not.toContain('__byokDialogGuard');
+
+    host.alert('Enter password: my-super-secret-value');
+    const events = readAndClearDialogEvents();
+    expect(events[0]?.message).toBe('Enter password: [REDACTED]');
+    expect(JSON.stringify(events)).not.toContain('my-super-secret-value');
+
+    expect(uninstallDialogGuard()).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(host, 'confirm')).toEqual(
+      descBefore,
+    );
+  });
 });

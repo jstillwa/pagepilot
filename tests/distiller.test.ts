@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearElementRefs,
+  collectSensitiveLayout,
   distillFrame,
   resolveElementRef,
 } from '../src/injected/distiller';
@@ -382,5 +383,94 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
 
     expect(res.elements.map((e) => e.tag)).toEqual(['input']);
     expect(res.scrollContainers).toEqual([]);
+  });
+
+  it('gates FrameSnapshot.tree via includeTree:false and supports read-only collectSensitiveLayout without wiping refs', () => {
+    document.body.innerHTML = `
+      <main>
+        <button id="go">Go</button>
+        <input id="pw" type="password" value="secret-val" aria-label="Secret" />
+        <iframe id="pay-frame"></iframe>
+      </main>
+    `;
+    const pw = document.getElementById('pw') as HTMLInputElement;
+    vi.spyOn(pw, 'getBoundingClientRect').mockReturnValue({
+      x: 12,
+      y: 24,
+      width: 180,
+      height: 32,
+      top: 24,
+      left: 12,
+      right: 192,
+      bottom: 56,
+      toJSON: () => ({}),
+    });
+    const iframe = document.getElementById('pay-frame') as HTMLIFrameElement;
+    Object.defineProperty(iframe, 'src', {
+      configurable: true,
+      value: 'https://pay.example/frame',
+    });
+    vi.spyOn(iframe, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 100,
+      width: 400,
+      height: 300,
+      top: 100,
+      left: 0,
+      right: 400,
+      bottom: 400,
+      toJSON: () => ({}),
+    });
+
+    const snap = distillFrame({ frameId: 0, includeTree: false });
+    expect(snap.skipped).toBe(false);
+    if (snap.skipped) return;
+    expect(snap.tree).toEqual({ role: 'WebArea', name: document.title });
+    expect(snap.tree.children).toBeUndefined();
+    const goRef = snap.elements.find((e) => e.name === 'Go')?.ref as string;
+    expect(resolveElementRef(goRef)?.id).toBe('go');
+
+    // collectSensitiveLayout must collect rects/iframes without wiping goRef!
+    const layout = collectSensitiveLayout({ frameId: 0 });
+    expect(layout.skipped).toBe(false);
+    if (layout.skipped) return;
+    expect(layout.sensitiveRects).toEqual([
+      { x: 12, y: 24, width: 180, height: 32 },
+    ]);
+    expect(layout.iframeRects).toEqual([
+      {
+        url: 'https://pay.example/frame',
+        rect: { x: 0, y: 100, width: 400, height: 300 },
+      },
+    ]);
+    expect(resolveElementRef(goRef)?.id).toBe('go');
+  });
+
+  it('classifies snake_case/camelCase/textarea placeholder secrets and avoids all-zeros Luhn false positives', () => {
+    document.body.innerHTML = `
+      <input id="zeros" type="text" value="0000000000000000" aria-label="Account Padding" />
+      <input id="snake" type="text" name="user_password" value="s3cr3t" />
+      <input id="camel" type="text" name="clientSecret" value="cs_123" />
+      <textarea id="ta" placeholder="Enter your api_key"></textarea>
+    `;
+
+    const res = distillFrame({ frameId: 0 });
+    expect(res.skipped).toBe(false);
+    if (res.skipped) return;
+
+    const zerosEl = res.elements.find((e) => e.name === 'Account Padding');
+    expect(zerosEl?.sensitive).toBeUndefined();
+    expect(zerosEl?.value).toBe('0000000000000000');
+
+    const snakeEl = res.elements.find(
+      (e) => e.value === '[REDACTED]' && e.tag === 'input',
+    );
+    expect(snakeEl?.sensitiveReason).toBe('secret_field');
+
+    const redactedInputs = res.elements.filter((e) => e.sensitive);
+    expect(redactedInputs.length).toBeGreaterThanOrEqual(3);
+    const taEl = res.elements.find((e) => e.tag === 'textarea');
+    expect(taEl?.sensitive).toBe(true);
+    expect(taEl?.sensitiveReason).toBe('secret_field');
   });
 });

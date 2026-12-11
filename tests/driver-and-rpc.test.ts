@@ -290,6 +290,14 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
           return [{ result: [] }] as never;
         }
         const frameId = injection.target.frameIds?.[0] ?? 0;
+        if (frameId === 4) {
+          throw new Error(
+            'Cannot access contents of url: missing host permission',
+          );
+        }
+        if ('files' in injection && injection.files) {
+          return [{ result: undefined }] as never;
+        }
         if (frameId === 3) {
           return [
             {
@@ -303,12 +311,12 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
             },
           ] as never;
         }
-        if (frameId === 4) {
-          throw new Error(
-            'Cannot access contents of url: missing host permission',
-          );
-        }
-        if (frameId === 5 && injection.func?.name === 'actuateInFrame') {
+        if (
+          frameId === 5 &&
+          injection.func?.name === 'dispatchPageEngine' &&
+          'args' in injection &&
+          injection.args?.[0] === 'actuate'
+        ) {
           return [
             {
               result: {
@@ -381,7 +389,10 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
     const receipt = await driver.actuate(10, { kind: 'click', ref: 'f5_e1' });
     expect(receipt.postcondition).toBe('met');
     const actuateCall = executeMock.mock.calls.find(
-      (c) => c[0].func?.name === 'actuateInFrame',
+      (c) =>
+        c[0].func?.name === 'dispatchPageEngine' &&
+        'args' in c[0] &&
+        c[0].args?.[0] === 'actuate',
     );
     expect(actuateCall?.[0].target.frameIds).toEqual([5]);
 
@@ -494,6 +505,9 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
       async (injection) => {
         if (injection.world === 'MAIN')
           return [{ result: { installed: true } }] as never;
+        if ('files' in injection && injection.files) {
+          return [{ result: undefined }] as never;
+        }
         return [
           {
             result: {
@@ -592,6 +606,9 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
         const frameId = injection.target.frameIds?.[0] ?? 0;
         if (frameId === 2) {
           throw new Error('Cannot access cross-origin frame');
+        }
+        if ('files' in injection && injection.files) {
+          return [{ result: undefined }] as never;
         }
         return [
           {
@@ -963,5 +980,200 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
     } finally {
       unregister();
     }
+  });
+
+  it('rejects obfuscated IPs, userinfo URLs, metadata hosts, and case-variant browser stores via url-kernel', async () => {
+    const driver = new ZeroCdpDriver();
+    await expect(
+      driver.navigate({ tabId: 1, url: 'http://0x7f000001/' }),
+    ).rejects.toBeInstanceOf(RestrictedSurfaceError);
+    await expect(
+      driver.navigate({ tabId: 1, url: 'https://user:pass@example.com/' }),
+    ).rejects.toBeInstanceOf(RestrictedSurfaceError);
+    await expect(
+      driver.navigate({
+        tabId: 1,
+        url: 'http://169.254.169.254/latest/meta-data/',
+      }),
+    ).rejects.toBeInstanceOf(RestrictedSurfaceError);
+    await expect(
+      driver.navigate({
+        tabId: 1,
+        url: 'https://chrome.google.com/WebStore/detail/abc',
+      }),
+    ).rejects.toBeInstanceOf(RestrictedSurfaceError);
+  });
+
+  it('injects /page-engine.js once per cold frame in ISOLATED world, skips re-injection when warm, and self-heals on __byokCold', async () => {
+    const driver = new ZeroCdpDriver();
+    vi.spyOn(fakeBrowser.tabs, 'get').mockImplementation((async () => ({
+      id: 21,
+      windowId: 1,
+      url: 'https://example.com',
+      title: 'Example',
+      active: true,
+      incognito: false,
+      index: 0,
+      highlighted: true,
+      pinned: false,
+    })) as unknown as typeof fakeBrowser.tabs.get);
+
+    vi.spyOn(fakeBrowser.webNavigation, 'getAllFrames').mockImplementation(
+      (async () => [
+        {
+          frameId: 0,
+          parentFrameId: -1,
+          url: 'https://example.com',
+          errorOccurred: false,
+          processId: 1,
+          tabId: 21,
+        },
+      ]) as unknown as typeof fakeBrowser.webNavigation.getAllFrames,
+    );
+
+    let simulateColdReload = false;
+    const executeMock = vi
+      .spyOn(fakeBrowser.scripting, 'executeScript')
+      .mockImplementation(async (injection) => {
+        if (injection.world === 'MAIN') {
+          return [{ result: [] }] as never;
+        }
+        if ('files' in injection && injection.files) {
+          simulateColdReload = false;
+          return [{ result: undefined }] as never;
+        }
+        if (simulateColdReload) {
+          return [{ result: { __byokCold: true } }] as never;
+        }
+        const op = 'args' in injection ? injection.args?.[0] : undefined;
+        if (op === 'actuate') {
+          return [
+            {
+              result: {
+                dispatched: true,
+                effect: 'changed',
+                postcondition: 'met',
+                ref: 'f0_e1',
+                action: 'click',
+              },
+            },
+          ] as never;
+        }
+        return [
+          {
+            result: {
+              skipped: false,
+              frameId: 0,
+              parentFrameId: -1,
+              url: 'https://example.com',
+              title: 'Example',
+              origin: 'https://example.com',
+              viewport: {
+                width: 1280,
+                height: 800,
+                scrollX: 0,
+                scrollY: 0,
+                devicePixelRatio: 1,
+              },
+              elements: [],
+              tree: { role: 'WebArea' },
+              sensitiveRects: [],
+              iframeRects: [],
+              scrollContainers: [],
+              fileInputs: [],
+              skippedHiddenCount: 0,
+            },
+          },
+        ] as never;
+      });
+
+    await driver.readPage(21);
+    const firstFileInjections = executeMock.mock.calls.filter(
+      (c) => 'files' in c[0] && c[0].files,
+    );
+    expect(firstFileInjections).toHaveLength(1);
+    expect(firstFileInjections[0]?.[0]).toMatchObject({
+      world: 'ISOLATED',
+      files: ['/page-engine.js'],
+    });
+    const firstDistillCall = executeMock.mock.calls.find(
+      (c) => 'args' in c[0] && c[0].args?.[0] === 'distill',
+    );
+    expect(
+      firstDistillCall && 'args' in firstDistillCall[0]
+        ? firstDistillCall[0].args?.[1]
+        : undefined,
+    ).toMatchObject({
+      includeTree: false,
+    });
+
+    // Warm frame: actuate does NOT re-inject /page-engine.js
+    await driver.actuate(21, { kind: 'click', ref: 'f0_e1' });
+    expect(
+      executeMock.mock.calls.filter((c) => 'files' in c[0] && c[0].files),
+    ).toHaveLength(1);
+
+    // Simulated frame reload returning { __byokCold: true } triggers self-healing re-injection
+    simulateColdReload = true;
+    const receipt = await driver.actuate(21, { kind: 'click', ref: 'f0_e1' });
+    expect(receipt.postcondition).toBe('met');
+    expect(
+      executeMock.mock.calls.filter((c) => 'files' in c[0] && c[0].files),
+    ).toHaveLength(2);
+  });
+
+  it('falls back to frameIds:[0] when detachTab allFrames uninstall fails and cleans up navigate timer on error', async () => {
+    const driver = new ZeroCdpDriver();
+    vi.spyOn(fakeBrowser.tabs, 'get').mockImplementation((async () => ({
+      id: 33,
+      windowId: 1,
+      url: 'https://example.com',
+      title: 'Example',
+      active: true,
+      incognito: false,
+      index: 0,
+      highlighted: true,
+      pinned: false,
+    })) as unknown as typeof fakeBrowser.tabs.get);
+
+    let failAllFrames = false;
+    const executeMock = vi
+      .spyOn(fakeBrowser.scripting, 'executeScript')
+      .mockImplementation(async (injection) => {
+        if (
+          failAllFrames &&
+          'allFrames' in injection.target &&
+          injection.target.allFrames
+        ) {
+          throw new Error('Cross-origin subframe denied');
+        }
+        return [{ result: true }] as never;
+      });
+
+    await driver.attachTab(33);
+    failAllFrames = true;
+    await driver.detachTab(33);
+
+    const frameZeroUninstall = executeMock.mock.calls.find(
+      (c) =>
+        c[0].world === 'MAIN' &&
+        c[0].func?.name === 'uninstallDialogGuard' &&
+        'frameIds' in c[0].target &&
+        c[0].target.frameIds?.[0] === 0,
+    );
+    expect(frameZeroUninstall).toBeDefined();
+
+    // Verify navigate() cleans up webNavigation/tabs listeners even when tabs.update throws
+    const removeCompletedSpy = vi.spyOn(
+      fakeBrowser.webNavigation.onCompleted,
+      'removeListener',
+    );
+    vi.spyOn(fakeBrowser.tabs, 'update').mockRejectedValueOnce(
+      new Error('Tab closed'),
+    );
+    await expect(
+      driver.navigate({ tabId: 33, url: 'https://example.com/next' }),
+    ).rejects.toThrow('Tab closed');
+    expect(removeCompletedSpy).toHaveBeenCalledTimes(1);
   });
 });
