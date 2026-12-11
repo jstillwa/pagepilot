@@ -1,5 +1,9 @@
 import { type Browser, browser as wxtBrowser } from 'wxt/browser';
 import {
+  CLOUD_METADATA_DNR_HOSTS,
+  matchesCanonicalDomain,
+} from '../net/url-kernel';
+import {
   type DomainPolicyConfig,
   type DomainPolicyDecision,
   evaluateDomainPolicy,
@@ -96,14 +100,11 @@ export function buildSessionDnrRules(
     ruleIdEnd?: number;
   } = {},
 ): Browser.declarativeNetRequest.Rule[] {
-  if (!options.tabIds || options.tabIds.length === 0) {
-    return [];
-  }
+  if (!options.tabIds || options.tabIds.length === 0) return [];
 
   const ruleIdStart = options.ruleIdStart ?? DEFAULT_DNR_RULE_ID_START;
   const ruleIdEnd = options.ruleIdEnd ?? DEFAULT_DNR_RULE_ID_END;
   let nextId = ruleIdStart;
-
   const allocId = (): number => {
     if (nextId > ruleIdEnd) {
       throw new Error(
@@ -113,156 +114,70 @@ export function buildSessionDnrRules(
     return nextId++;
   };
 
-  const tabScope: Pick<Browser.declarativeNetRequest.RuleCondition, 'tabIds'> =
-    {
-      tabIds: [...options.tabIds],
-    };
-
+  const tabIds = [...options.tabIds];
   const resourceTypes = [...ENFORCED_RESOURCE_TYPES];
   const rules: Browser.declarativeNetRequest.Rule[] = [];
+
+  const pushDomainRules = (
+    domains: readonly string[],
+    priority: number,
+    type: 'allow' | 'block',
+  ): void => {
+    if (domains.length === 0) return;
+    const { requestDomains, ipv6Filters } = splitDnrDomains(domains);
+    if (requestDomains.length > 0) {
+      rules.push({
+        id: allocId(),
+        priority,
+        action: { type },
+        condition: { requestDomains, resourceTypes, tabIds },
+      });
+    }
+    for (const urlFilter of ipv6Filters) {
+      rules.push({
+        id: allocId(),
+        priority,
+        action: { type },
+        condition: { urlFilter, resourceTypes, tabIds },
+      });
+    }
+  };
 
   const allowlist = normalizeDomainList(policy.allowlist);
   const blocklist = normalizeDomainList(policy.blocklist);
   const guardlist = getEffectiveGuardlist(policy);
   const guardlistOverrides = normalizeDomainList(policy.guardlistOverrides);
 
-  // Priority 1: When allowlist is active, block all other requests in scope
+  // Priority 1/10: Allowlist mode blocks everything else, then permits allowlisted domains
   if (allowlist.length > 0) {
     rules.push({
       id: allocId(),
       priority: 1,
       action: { type: 'block' },
-      condition: {
-        urlFilter: '*',
-        resourceTypes,
-        ...tabScope,
-      },
+      condition: { urlFilter: '*', resourceTypes, tabIds },
     });
-
-    // Priority 10: Permit explicitly allowlisted domains
-    const { requestDomains, ipv6Filters } = splitDnrDomains(allowlist);
-    if (requestDomains.length > 0) {
-      rules.push({
-        id: allocId(),
-        priority: 10,
-        action: { type: 'allow' },
-        condition: {
-          requestDomains,
-          resourceTypes,
-          ...tabScope,
-        },
-      });
-    }
-    for (const urlFilter of ipv6Filters) {
-      rules.push({
-        id: allocId(),
-        priority: 10,
-        action: { type: 'allow' },
-        condition: {
-          urlFilter,
-          resourceTypes,
-          ...tabScope,
-        },
-      });
-    }
+    pushDomainRules(allowlist, 10, 'allow');
   }
 
-  // Priority 20: Default sensitive banking / password-manager / IdP guardlist
-  if (guardlist.length > 0) {
-    const { requestDomains, ipv6Filters } = splitDnrDomains(guardlist);
-    if (requestDomains.length > 0) {
-      rules.push({
-        id: allocId(),
-        priority: 20,
-        action: { type: 'block' },
-        condition: {
-          requestDomains,
-          resourceTypes,
-          ...tabScope,
-        },
-      });
-    }
-    for (const urlFilter of ipv6Filters) {
-      rules.push({
-        id: allocId(),
-        priority: 20,
-        action: { type: 'block' },
-        condition: {
-          urlFilter,
-          resourceTypes,
-          ...tabScope,
-        },
-      });
-    }
-  }
+  // Priority 20: Default sensitive guardlist
+  pushDomainRules(guardlist, 20, 'block');
 
-  // Priority 25: Explicit guardlist overrides (only when not ruled out by allowlist)
+  // Priority 25: Explicit guardlist overrides (only when not excluded by allowlist)
   const effectiveOverrides =
     allowlist.length > 0
       ? guardlistOverrides.filter((override) =>
-          allowlist.some(
-            (allowed) =>
-              override === allowed || override.endsWith(`.${allowed}`),
+          allowlist.some((allowed) =>
+            matchesCanonicalDomain(override, allowed),
           ),
         )
       : guardlistOverrides;
+  pushDomainRules(effectiveOverrides, 25, 'allow');
 
-  if (effectiveOverrides.length > 0) {
-    const { requestDomains, ipv6Filters } = splitDnrDomains(effectiveOverrides);
-    if (requestDomains.length > 0) {
-      rules.push({
-        id: allocId(),
-        priority: 25,
-        action: { type: 'allow' },
-        condition: {
-          requestDomains,
-          resourceTypes,
-          ...tabScope,
-        },
-      });
-    }
-    for (const urlFilter of ipv6Filters) {
-      rules.push({
-        id: allocId(),
-        priority: 25,
-        action: { type: 'allow' },
-        condition: {
-          urlFilter,
-          resourceTypes,
-          ...tabScope,
-        },
-      });
-    }
-  }
+  // Priority 30: Explicit blocklist always wins over allowlist/guardlist overrides
+  pushDomainRules(blocklist, 30, 'block');
 
-  // Priority 30: Explicit blocklist always wins
-  if (blocklist.length > 0) {
-    const { requestDomains, ipv6Filters } = splitDnrDomains(blocklist);
-    if (requestDomains.length > 0) {
-      rules.push({
-        id: allocId(),
-        priority: 30,
-        action: { type: 'block' },
-        condition: {
-          requestDomains,
-          resourceTypes,
-          ...tabScope,
-        },
-      });
-    }
-    for (const urlFilter of ipv6Filters) {
-      rules.push({
-        id: allocId(),
-        priority: 30,
-        action: { type: 'block' },
-        condition: {
-          urlFilter,
-          resourceTypes,
-          ...tabScope,
-        },
-      });
-    }
-  }
+  // Priority 40: Cloud metadata & mapped/IPv6 metadata endpoints are non-overridable
+  pushDomainRules(CLOUD_METADATA_DNR_HOSTS, 40, 'block');
 
   return rules;
 }
@@ -282,6 +197,7 @@ export class DnrPolicyManager {
   private active = false;
   private listenerAttached = false;
   private activeRuleIds = new Set<number>();
+  private operationQueue: Promise<void> = Promise.resolve();
 
   constructor(policy: DomainPolicyConfig = {}, options: DnrPolicyOptions = {}) {
     this.policy = policy;
@@ -304,24 +220,21 @@ export class DnrPolicyManager {
     return [...this.activeRuleIds];
   }
 
+  private enqueue<T>(op: () => Promise<T>): Promise<T> {
+    const next = this.operationQueue.then(op, op);
+    const noop = () => undefined;
+    this.operationQueue = next.then(noop, noop);
+    return next;
+  }
+
   private readonly handleCommitted = (
     details: Browser.webNavigation.WebNavigationTransitionCallbackDetails,
   ): void => {
-    if (!this.active) {
-      return;
-    }
-    if (this.tabIds.length === 0 || !this.tabIds.includes(details.tabId)) {
-      return;
-    }
-    // Avoid infinite redirect loop on our own blanking fallback page
-    if (details.url === 'about:blank') {
-      return;
-    }
+    if (!this.active || !this.tabIds.includes(details.tabId)) return;
+    if (details.url === 'about:blank') return;
 
     const decision = evaluateDomainPolicy(details.url, this.policy);
-    if (decision.allowed) {
-      return;
-    }
+    if (decision.allowed) return;
 
     this.onBlockedNavigation?.({
       tabId: details.tabId,
@@ -337,13 +250,8 @@ export class DnrPolicyManager {
     ) {
       try {
         const result = this.tabs.update(details.tabId, { url: 'about:blank' });
-        if (
-          result &&
-          typeof (result as Promise<unknown>).catch === 'function'
-        ) {
-          (result as Promise<unknown>).catch(() => {
-            // Tab may already be closed during teardown
-          });
+        if (result && typeof result.catch === 'function') {
+          result.catch(() => {});
         }
       } catch {
         // Ignore synchronous tab-update errors on closed tabs
@@ -366,13 +274,33 @@ export class DnrPolicyManager {
     return [...ids];
   }
 
-  async activate(): Promise<void> {
+  private async applyRulesInternal(): Promise<void> {
+    const removeRuleIds = await this.collectManagedRuleIds();
+    const addRules = buildSessionDnrRules(this.policy, {
+      tabIds: this.tabIds,
+      ruleIdStart: this.ruleIdStart,
+      ruleIdEnd: this.ruleIdEnd,
+    });
+    if (removeRuleIds.length === 0 && addRules.length === 0) {
+      this.activeRuleIds.clear();
+      return;
+    }
+    try {
+      await this.dnr.updateSessionRules({ removeRuleIds, addRules });
+      this.activeRuleIds = new Set(addRules.map((r) => r.id));
+    } catch (error) {
+      await this.deactivateInternal().catch(() => {});
+      throw error;
+    }
+  }
+
+  private async activateInternal(): Promise<void> {
     if (this.tabIds.length === 0) {
       throw new Error(
         'DnrPolicyManager.activate() requires at least one explicit tabId',
       );
     }
-    await this.applyRules();
+    await this.applyRulesInternal();
     try {
       if (!this.listenerAttached) {
         this.webNavigationOnCommitted.addListener(this.handleCommitted);
@@ -380,62 +308,26 @@ export class DnrPolicyManager {
       }
       this.active = true;
     } catch (error) {
-      await this.deactivate().catch(() => {});
+      await this.deactivateInternal().catch(() => {});
       throw error;
     }
   }
 
-  async updatePolicy(
+  private async updatePolicyInternal(
     policy: DomainPolicyConfig,
     tabIds?: readonly number[],
   ): Promise<void> {
     this.policy = policy;
-    if (tabIds !== undefined) {
-      this.tabIds = [...tabIds];
-    }
-    if (this.active) {
-      if (this.tabIds.length === 0) {
-        await this.deactivate();
-        return;
-      }
-      await this.applyRules();
-    }
-  }
-
-  async setTrackedTabIds(tabIds: readonly number[]): Promise<void> {
-    this.tabIds = [...tabIds];
-    if (this.active) {
-      if (this.tabIds.length === 0) {
-        await this.deactivate();
-        return;
-      }
-      await this.applyRules();
-    }
-  }
-
-  private async applyRules(): Promise<void> {
-    const removeRuleIds = await this.collectManagedRuleIds();
-    const addRules = buildSessionDnrRules(this.policy, {
-      tabIds: this.tabIds,
-      ruleIdStart: this.ruleIdStart,
-      ruleIdEnd: this.ruleIdEnd,
-    });
-
-    if (removeRuleIds.length === 0 && addRules.length === 0) {
-      this.activeRuleIds.clear();
+    if (tabIds !== undefined) this.tabIds = [...tabIds];
+    if (!this.active) return;
+    if (this.tabIds.length === 0) {
+      await this.deactivateInternal();
       return;
     }
-
-    try {
-      await this.dnr.updateSessionRules({ removeRuleIds, addRules });
-      this.activeRuleIds = new Set(addRules.map((r) => r.id));
-    } catch (error) {
-      await this.deactivate().catch(() => {});
-      throw error;
-    }
+    await this.applyRulesInternal();
   }
 
-  async deactivate(): Promise<void> {
+  private async deactivateInternal(): Promise<void> {
     this.active = false;
     if (this.listenerAttached) {
       try {
@@ -450,6 +342,22 @@ export class DnrPolicyManager {
     if (removeRuleIds.length > 0) {
       await this.dnr.updateSessionRules({ removeRuleIds });
     }
+  }
+
+  activate(): Promise<void> {
+    return this.enqueue(() => this.activateInternal());
+  }
+  updatePolicy(
+    policy: DomainPolicyConfig,
+    tabIds?: readonly number[],
+  ): Promise<void> {
+    return this.enqueue(() => this.updatePolicyInternal(policy, tabIds));
+  }
+  setTrackedTabIds(tabIds: readonly number[]): Promise<void> {
+    return this.enqueue(() => this.updatePolicyInternal(this.policy, tabIds));
+  }
+  deactivate(): Promise<void> {
+    return this.enqueue(() => this.deactivateInternal());
   }
 }
 
@@ -467,7 +375,6 @@ export async function cleanupStaleManagedDnrRules(
   const removeRuleIds = existing
     .filter((rule) => rule.id >= ruleIdStart && rule.id <= ruleIdEnd)
     .map((rule) => rule.id);
-
   if (removeRuleIds.length > 0) {
     await dnr.updateSessionRules({ removeRuleIds });
   }

@@ -7,6 +7,7 @@ import {
   redactText,
   redactUrl,
 } from '../src/safety/redactor';
+import { scrubDialogSecretAssignments } from '../src/safety/secret-patterns';
 
 describe('WS-5 redactor (INV-007)', () => {
   it('validates 13-19 digit numbers with Luhn checksum and redacts Luhn-valid numbers in text', () => {
@@ -250,5 +251,86 @@ describe('WS-5 redactor (INV-007)', () => {
     const scrubbedCircular = redactLogPayload(circular);
     expect(scrubbedCircular.value).toBe('[REDACTED]');
     expect(scrubbedCircular.self).toBe('[Circular]');
+  });
+
+  it('redacts numeric and bigint secrets while preserving outlineDiff and secret-key booleans', () => {
+    const scrubbed = redactReceipt({
+      pin: 1234,
+      otp: 918273n,
+      isPassword: true,
+      port: 8080,
+      inputType: 'password',
+      tabId: 42,
+      value: 4321,
+      readbackValue: 9999n,
+      outlineDiff: {
+        domChanged: true,
+        beforeDisabled: false,
+        afterDisabled: false,
+        beforeChecked: false,
+        beforeValue: 1111,
+        afterValue: 2222n,
+      },
+    });
+
+    expect(scrubbed.pin).toBe('[REDACTED]');
+    expect(scrubbed.otp).toBe('[REDACTED]');
+    expect(scrubbed.isPassword).toBe(true);
+    expect(scrubbed.port).toBe(8080);
+    expect(scrubbed.tabId).toBe(42);
+    expect(scrubbed.value).toBe('[REDACTED]');
+    expect(scrubbed.readbackValue).toBe('[REDACTED]');
+    expect(scrubbed.outlineDiff.domChanged).toBe(true);
+    expect(scrubbed.outlineDiff.beforeDisabled).toBe(false);
+    expect(scrubbed.outlineDiff.afterDisabled).toBe(false);
+    expect(scrubbed.outlineDiff.beforeChecked).toBe(false);
+    expect(scrubbed.outlineDiff.beforeValue).toBe('[REDACTED]');
+    expect(scrubbed.outlineDiff.afterValue).toBe('[REDACTED]');
+  });
+
+  it('redacts Bearer tokens with trailing base64 padding, underscore-normalized AWS params, and multi-word EOL dialog passphrases', () => {
+    expect(redactText('Authorization: Bearer abcdefghijkl==')).toBe(
+      'Authorization: [REDACTED:SECRET]',
+    );
+    expect(redactText('Authorization: Bearer abcdefghijkl+/')).toBe(
+      'Authorization: [REDACTED:SECRET]',
+    );
+
+    const awsUrl = redactUrl(
+      'https://s3.example.com/bucket/key?x_amz_signature=deadbeef&X-Amz-Security-Token=tok123&page=1',
+    );
+    expect(awsUrl).toContain('x_amz_signature=REDACTED');
+    expect(awsUrl).toContain('X-Amz-Security-Token=REDACTED');
+    expect(awsUrl).toContain('page=1');
+    expect(awsUrl).not.toContain('deadbeef');
+    expect(awsUrl).not.toContain('tok123');
+
+    const dialogScrubbed = scrubDialogSecretAssignments(
+      'Passphrase: correct horse battery staple\nRecovery seed is alpha beta gamma\nStatus: ok',
+    );
+    expect(dialogScrubbed).toContain('Passphrase: [REDACTED]');
+    expect(dialogScrubbed).toContain('seed: [REDACTED]');
+    expect(dialogScrubbed).toContain('Status: ok');
+    expect(dialogScrubbed).not.toContain('correct horse');
+    expect(dialogScrubbed).not.toContain('alpha beta');
+
+    // Truncated PEM private key without END marker redacts from BEGIN to end of text
+    const truncatedPem =
+      'debug prefix -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA_synthetic_truncated_body';
+    const scrubbedTruncated = redactText(truncatedPem);
+    expect(scrubbedTruncated).toBe('debug prefix [REDACTED:PRIVATE_KEY]');
+    expect(scrubbedTruncated).not.toContain('MIIEowIBAAKCAQEA');
+
+    const completeThenTruncated =
+      '-----BEGIN PRIVATE KEY-----\nAAA\n-----END PRIVATE KEY----- mid -----BEGIN EC PRIVATE KEY-----\nTRUNCATED_SECRET';
+    expect(redactText(completeThenTruncated)).toBe(
+      '[REDACTED:PRIVATE_KEY] mid [REDACTED:PRIVATE_KEY]',
+    );
+
+    // Linear-time private key block handling on thousands of unmatched BEGIN markers
+    const unmatchedBegins = '-----BEGIN PRIVATE KEY-----\n'.repeat(5_000);
+    const start = performance.now();
+    expect(redactText(unmatchedBegins)).toBe('[REDACTED:PRIVATE_KEY]');
+    expect(performance.now() - start).toBeLessThan(100);
   });
 });

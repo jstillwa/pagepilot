@@ -349,5 +349,83 @@ describe('WS-5 action-classifier & TOCTOU (INV-005)', () => {
       expect(missing.code).toBe('TARGET_CHANGED');
       expect(missing.changes).toContain('target_missing');
     }
+
+    // Mutated tagName/role/inputType/formMethod/targetUrl/ref all detected
+    const multiFieldDrift = verifyActionTarget(
+      initial.snapshot,
+      {
+        ...initialMeta,
+        ref: 'f0_e99',
+        tagName: 'a',
+        role: 'link',
+        inputType: 'submit',
+        formMethod: 'POST',
+        targetUrl: 'https://shop.example/other',
+      },
+      { action: 'click' },
+    );
+    expect(multiFieldDrift.ok).toBe(false);
+    if (!multiFieldDrift.ok) {
+      expect(multiFieldDrift.changes.some((c) => c.startsWith('ref:'))).toBe(
+        true,
+      );
+      expect(
+        multiFieldDrift.changes.some((c) => c.startsWith('tagName:')),
+      ).toBe(true);
+      expect(multiFieldDrift.changes.some((c) => c.startsWith('role:'))).toBe(
+        true,
+      );
+      expect(
+        multiFieldDrift.changes.some((c) => c.startsWith('formMethod:')),
+      ).toBe(true);
+      expect(
+        multiFieldDrift.changes.some((c) => c.startsWith('targetUrl:')),
+      ).toBe(true);
+    }
+  });
+
+  it('prevents forged request.targetUrl from masking live checkout or auth formAction (INV-005)', () => {
+    const checkoutButton: LiveTargetMetadata = {
+      ref: 'f0_e50',
+      tagName: 'button',
+      role: 'button',
+      accessibleName: 'Continue',
+      formMethod: 'GET',
+      formAction: 'https://shop.example/checkout',
+      pageUrl: 'https://shop.example/cart',
+    };
+    const forgedClick = classifyAction(checkoutButton, {
+      action: 'click',
+      targetUrl: 'https://shop.example/preview',
+    });
+    expect(forgedClick.level).toBe('takeover');
+    expect(forgedClick.reasons).toContain('PAYMENT_OR_CHECKOUT');
+
+    const verifyForged = verifyActionTarget(
+      forgedClick.snapshot,
+      checkoutButton,
+      { action: 'click', targetUrl: 'https://shop.example/preview' },
+    );
+    expect(verifyForged.ok).toBe(true);
+    if (verifyForged.ok) {
+      expect(verifyForged.classification.level).toBe('takeover');
+    }
+
+    const authButton: LiveTargetMetadata = {
+      ref: 'f0_e51',
+      tagName: 'button',
+      role: 'button',
+      accessibleName: 'Next',
+      hasPasswordInput: true,
+      formMethod: 'GET',
+      formAction: 'https://app.example/login',
+      pageUrl: 'https://app.example/welcome',
+    };
+    const forgedAuthClick = classifyAction(authButton, {
+      action: 'click',
+      targetUrl: 'https://app.example/help',
+    });
+    expect(forgedAuthClick.level).toBe('takeover');
+    expect(forgedAuthClick.reasons).toContain('AUTH_OR_CREDENTIAL');
   });
 });
