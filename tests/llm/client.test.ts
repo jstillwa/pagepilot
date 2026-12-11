@@ -136,6 +136,7 @@ describe('WS-3 unified client, mock adapter, and URL/secret guards', () => {
       'http://metadata.google.internal./computeMetadata/v1/',
       'https://metadata.google.internal/computeMetadata/v1/',
       'http://[fe80::1]/v1',
+      'http://[2606:4700:4700::1111]/v1',
       'http://0.0.0.0:11434/v1',
       'http://api.openai.com/v1',
       'file:///etc/passwd',
@@ -194,6 +195,12 @@ describe('WS-3 unified client, mock adapter, and URL/secret guards', () => {
     );
     expect(validateProviderUrl('https://172.16.0.10:8443/v1').hostname).toBe(
       '172.16.0.10',
+    );
+    expect(
+      validateProviderUrl('https://[2606:4700:4700::1111]/v1').hostname,
+    ).toBe('[2606:4700:4700::1111]');
+    expect(validateProviderUrl('http://[fd12:3456::1]:11434/v1').hostname).toBe(
+      '[fd12:3456::1]',
     );
   });
 

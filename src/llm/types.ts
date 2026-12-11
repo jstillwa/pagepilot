@@ -420,9 +420,9 @@ function isLocalOrLanHost(hostname: string): boolean {
     return isLanIpv4(mappedV4[0], mappedV4[1]);
   }
 
-  // IPv6 unique-local fc00::/7 (excluding fd00:ec2::254 blocked earlier)
-  if (/^f[cd][0-9a-f]{2}:/.test(host)) {
-    return true;
+  // IPv6 literal: never fall through to single-label hostname check; only loopback (above) or ULA (fc00::/7) is local
+  if (host.includes(':')) {
+    return /^f[cd][0-9a-f]{2}:/.test(host);
   }
 
   // Single-label hostnames (e.g. "ollama", "lmstudio") and local LAN suffixes
