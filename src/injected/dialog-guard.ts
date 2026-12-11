@@ -18,10 +18,13 @@ interface DialogGuardState {
   originalPrompt:
     | ((message?: unknown, defaultText?: string) => string | null)
     | undefined;
+  alertDesc: PropertyDescriptor | undefined;
+  confirmDesc: PropertyDescriptor | undefined;
+  promptDesc: PropertyDescriptor | undefined;
 }
 
 interface GuardHost {
-  __byokDialogGuard?: DialogGuardState;
+  [key: symbol]: DialogGuardState | undefined;
   alert?: (message?: unknown) => void;
   confirm?: (message?: unknown) => boolean;
   prompt?: (message?: unknown, defaultText?: string) => string | null;
@@ -32,17 +35,21 @@ interface GuardHost {
  * on active agent tabs so synchronous alert/confirm/prompt never deadlock
  * scripting.executeScript. Confirm returns false and prompt returns null so
  * destructive confirmations are never auto-accepted.
+ *
+ * Uses Symbol.for inside each exported function (no module closures) so
+ * Function.prototype.toString() serializes cleanly in world: 'MAIN'.
  */
 export function installDialogGuard(
   options?: DialogGuardInstallOptions,
 ): DialogGuardInstallResult {
+  const guardSymbol = Symbol.for('byok.dialogGuard');
   const host = globalThis as unknown as GuardHost;
   const maxLogSize =
     typeof options?.maxLogSize === 'number' && options.maxLogSize > 0
       ? Math.floor(options.maxLogSize)
       : 50;
 
-  const existing = host.__byokDialogGuard;
+  const existing = host[guardSymbol];
   if (existing) {
     existing.active = true;
     existing.maxLogSize = maxLogSize;
@@ -53,12 +60,13 @@ export function installDialogGuard(
     active: true,
     maxLogSize,
     events: [],
-    originalAlert:
-      typeof host.alert === 'function' ? host.alert.bind(host) : undefined,
+    originalAlert: typeof host.alert === 'function' ? host.alert : undefined,
     originalConfirm:
-      typeof host.confirm === 'function' ? host.confirm.bind(host) : undefined,
-    originalPrompt:
-      typeof host.prompt === 'function' ? host.prompt.bind(host) : undefined,
+      typeof host.confirm === 'function' ? host.confirm : undefined,
+    originalPrompt: typeof host.prompt === 'function' ? host.prompt : undefined,
+    alertDesc: Object.getOwnPropertyDescriptor(host, 'alert'),
+    confirmDesc: Object.getOwnPropertyDescriptor(host, 'confirm'),
+    promptDesc: Object.getOwnPropertyDescriptor(host, 'prompt'),
   };
 
   const pushEvent = (event: DialogEvent) => {
@@ -71,24 +79,31 @@ export function installDialogGuard(
   const sanitizeDialogText = (raw: unknown): string => {
     if (raw === undefined || raw === null) return '';
     let text = String(raw);
-    // Redact sensitive URL query parameters (token, key, secret, auth, code, password, session, sig).
     text = text.replace(
-      /([?&](?:token|key|secret|auth|code|password|passwd|session|sig)=)([^&\s]+)/gi,
+      /([?&](?:token|access_token|refresh_token|id_token|auth_token|key|api_key|apikey|secret|client_secret|auth|code|password|passwd|pass|pwd|session|session_id|sid|sig|signature|[a-z0-9_]+_key)=)([^&\s]+)/gi,
       '$1[REDACTED]',
     );
-    // Redact Bearer / Basic auth tokens if embedded in dialog text.
     text = text.replace(
       /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
       '$1 [REDACTED]',
     );
+    text = text.replace(
+      /(?<![?&])\b(password|passwd|passphrase|passcode|pin|secret|token|otp|totp|cvv|cvc|csc|api[_ -]?key|auth[_ -]?code|verification[_ -]?code|credential|recovery|seed|private[_ -]?key)\b\s*(?:is\b|:|=)[^\r\n]*/gi,
+      '$1: [REDACTED]',
+    );
     return text.slice(0, 500);
   };
 
-  host.__byokDialogGuard = state;
+  Object.defineProperty(host, guardSymbol, {
+    value: state,
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  });
 
   host.alert = (message?: unknown) => {
     if (!state.active) {
-      state.originalAlert?.(message);
+      state.originalAlert?.call(host, message);
       return;
     }
     pushEvent({
@@ -101,7 +116,9 @@ export function installDialogGuard(
 
   host.confirm = (message?: unknown): boolean => {
     if (!state.active) {
-      return state.originalConfirm ? state.originalConfirm(message) : false;
+      return state.originalConfirm
+        ? state.originalConfirm.call(host, message)
+        : false;
     }
     pushEvent({
       kind: 'confirm',
@@ -115,7 +132,7 @@ export function installDialogGuard(
   host.prompt = (message?: unknown, defaultText?: string): string | null => {
     if (!state.active) {
       return state.originalPrompt
-        ? state.originalPrompt(message, defaultText)
+        ? state.originalPrompt.call(host, message, defaultText)
         : null;
     }
     const hasDefault =
@@ -140,8 +157,9 @@ export function installDialogGuard(
  * active session guard.
  */
 export function readAndClearDialogEvents(): DialogEvent[] {
+  const guardSymbol = Symbol.for('byok.dialogGuard');
   const host = globalThis as unknown as GuardHost;
-  const state = host.__byokDialogGuard;
+  const state = host[guardSymbol];
   if (!state || state.events.length === 0) {
     return [];
   }
@@ -155,21 +173,39 @@ export function readAndClearDialogEvents(): DialogEvent[] {
  * tab is detached from the agent session.
  */
 export function uninstallDialogGuard(): boolean {
+  const guardSymbol = Symbol.for('byok.dialogGuard');
   const host = globalThis as unknown as GuardHost;
-  const state = host.__byokDialogGuard;
+  const state = host[guardSymbol];
   if (!state) {
     return false;
   }
   state.active = false;
-  if (state.originalAlert) {
-    host.alert = state.originalAlert;
-  }
-  if (state.originalConfirm) {
-    host.confirm = state.originalConfirm;
-  }
-  if (state.originalPrompt) {
-    host.prompt = state.originalPrompt;
-  }
-  delete host.__byokDialogGuard;
+
+  const restoreProp = (
+    name: 'alert' | 'confirm' | 'prompt',
+    desc: PropertyDescriptor | undefined,
+    fallback: unknown,
+  ) => {
+    if (desc) {
+      try {
+        Object.defineProperty(host, name, desc);
+        return;
+      } catch {
+        // Fall through to direct assignment if property is non-configurable.
+      }
+    }
+    try {
+      delete (host as unknown as Record<string, unknown>)[name];
+    } catch {
+      if (fallback !== undefined) {
+        (host as unknown as Record<string, unknown>)[name] = fallback;
+      }
+    }
+  };
+
+  restoreProp('alert', state.alertDesc, state.originalAlert);
+  restoreProp('confirm', state.confirmDesc, state.originalConfirm);
+  restoreProp('prompt', state.promptDesc, state.originalPrompt);
+  delete (host as unknown as Record<symbol, unknown>)[guardSymbol];
   return true;
 }

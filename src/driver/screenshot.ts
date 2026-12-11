@@ -1,4 +1,5 @@
 import { browser } from 'wxt/browser';
+import { decodeBase64, encodeBase64 } from '../shared/base64';
 import type { Rect, ScreenshotOptions, ScreenshotResult } from './types';
 
 export interface OffscreenCanvasLike {
@@ -38,25 +39,13 @@ function decodeDataUrlToBlob(dataUrl: string): Blob {
   const base64Body = dataUrl.slice(commaIdx + 1);
   const mimeMatch = /^data:([^;]+);base64$/i.exec(header);
   const mimeType = mimeMatch?.[1] ?? 'image/png';
-
-  const bin = atob(base64Body);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) {
-    bytes[i] = bin.charCodeAt(i);
-  }
+  const bytes = decodeBase64(base64Body);
   return new Blob([bytes], { type: mimeType });
 }
 
 async function encodeBlobToDataUrl(blob: Blob): Promise<string> {
   const buf = await blob.arrayBuffer();
-  const bytes = new Uint8Array(buf);
-  let binary = '';
-  const CHUNK_SIZE = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
-    const slice = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
-    binary += String.fromCharCode(...slice);
-  }
-  const base64 = btoa(binary);
+  const base64 = encodeBase64(new Uint8Array(buf));
   const mimeType = blob.type || 'image/png';
   return `data:${mimeType};base64,${base64}`;
 }
@@ -83,8 +72,7 @@ function clampRectToCanvas(
   const width = right - x;
   const height = bottom - y;
 
-  if (width <= 0 || height <= 0) return null;
-  return { x, y, width, height };
+  return width > 0 && height > 0 ? { x, y, width, height } : null;
 }
 
 export async function processScreenshotDataUrl(
@@ -97,8 +85,7 @@ export async function processScreenshotDataUrl(
       ? Math.floor(options.maxDimension)
       : 1280;
   const format = options?.format === 'jpeg' ? 'jpeg' : 'png';
-  const mimeType: 'image/png' | 'image/jpeg' =
-    format === 'jpeg' ? 'image/jpeg' : 'image/png';
+  const mimeType: 'image/png' | 'image/jpeg' = `image/${format}`;
   const dpr =
     typeof options?.devicePixelRatio === 'number' &&
     options.devicePixelRatio > 0
@@ -136,13 +123,12 @@ export async function processScreenshotDataUrl(
     const height = Math.max(1, Math.round(originalHeight * targetScale));
     const scaleX = width / originalWidth;
     const scaleY = height / originalHeight;
-    const scale = originalWidth >= originalHeight ? scaleX : scaleY;
-    const inverseScale =
-      longEdge > maxDimension
-        ? originalWidth >= originalHeight
-          ? originalWidth / width
-          : originalHeight / height
-        : 1;
+    const [origMajor, scaledMajor] =
+      originalWidth >= originalHeight
+        ? [originalWidth, width]
+        : [originalHeight, height];
+    const scale = scaledMajor / origMajor;
+    const inverseScale = longEdge > maxDimension ? origMajor / scaledMajor : 1;
 
     const canvas = createCanvas(width, height);
     const ctx = canvas.getContext('2d');

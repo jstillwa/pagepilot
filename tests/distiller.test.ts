@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearElementRefs,
+  collectSensitiveLayout,
   distillFrame,
   resolveElementRef,
 } from '../src/injected/distiller';
+import { createPromptFramer } from '../src/safety/prompt-framing';
+import { redactSnapshot, type SnapshotElement } from '../src/safety/redactor';
 
 describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
   beforeEach(() => {
@@ -186,7 +189,8 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
 
     expect(result.fileInputs).toHaveLength(1);
     expect(result.fileInputs[0]).toMatchObject({
-      name: 'Upload Avatar',
+      ref: expect.stringMatching(/^f0_e\d+$/),
+      name: '',
       accept: '.png,.jpg',
       multiple: true,
     });
@@ -270,11 +274,13 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
     expect(res.skipped).toBe(false);
     if (res.skipped) return;
 
-    const pwEl = res.elements.find((e) => e.name === 'Password');
-    const otpEl = res.elements.find((e) => e.name === 'OTP');
+    const pwEl = res.elements.find((e) => e.inputType === 'password');
+    const otpEl = res.elements.find((e) => e.autocomplete === 'one-time-code');
     expect(pwEl?.sensitive).toBe(true);
+    expect(pwEl?.name).toBe('');
     expect(pwEl?.value).toBe('[REDACTED]');
     expect(otpEl?.sensitive).toBe(true);
+    expect(otpEl?.name).toBe('');
     expect(otpEl?.value).toBe('[REDACTED]');
     expect(res.sensitiveRects).toEqual([
       { x: 10, y: 20, width: 200, height: 36 },
@@ -349,8 +355,9 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
     expect(res.skipped).toBe(false);
     if (res.skipped) return;
 
-    const apiKeyEl = res.elements.find((e) => e.name === 'API Key');
+    const apiKeyEl = res.elements.find((e) => e.tag === 'textarea');
     expect(apiKeyEl?.sensitive).toBe(true);
+    expect(apiKeyEl?.name).toBe('');
     expect(apiKeyEl?.value).toBe('[REDACTED]');
 
     const serializedTree = JSON.stringify(res.tree);
@@ -382,5 +389,185 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
 
     expect(res.elements.map((e) => e.tag)).toEqual(['input']);
     expect(res.scrollContainers).toEqual([]);
+  });
+
+  it('gates FrameSnapshot.tree via includeTree:false and supports read-only collectSensitiveLayout without wiping refs', () => {
+    document.body.innerHTML = `
+      <main>
+        <button id="go">Go</button>
+        <input id="pw" type="password" value="secret-val" aria-label="Secret" />
+        <iframe id="pay-frame"></iframe>
+      </main>
+    `;
+    const pw = document.getElementById('pw') as HTMLInputElement;
+    vi.spyOn(pw, 'getBoundingClientRect').mockReturnValue({
+      x: 12,
+      y: 24,
+      width: 180,
+      height: 32,
+      top: 24,
+      left: 12,
+      right: 192,
+      bottom: 56,
+      toJSON: () => ({}),
+    });
+    const iframe = document.getElementById('pay-frame') as HTMLIFrameElement;
+    Object.defineProperty(iframe, 'src', {
+      configurable: true,
+      value: 'https://pay.example/frame',
+    });
+    vi.spyOn(iframe, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 100,
+      width: 400,
+      height: 300,
+      top: 100,
+      left: 0,
+      right: 400,
+      bottom: 400,
+      toJSON: () => ({}),
+    });
+
+    const snap = distillFrame({ frameId: 0, includeTree: false });
+    expect(snap.skipped).toBe(false);
+    if (snap.skipped) return;
+    expect(snap.tree).toEqual({ role: 'WebArea', name: document.title });
+    expect(snap.tree.children).toBeUndefined();
+    const goRef = snap.elements.find((e) => e.name === 'Go')?.ref as string;
+    expect(resolveElementRef(goRef)?.id).toBe('go');
+
+    // collectSensitiveLayout must collect rects/iframes without wiping goRef!
+    const layout = collectSensitiveLayout({ frameId: 0 });
+    expect(layout.skipped).toBe(false);
+    if (layout.skipped) return;
+    expect(layout.sensitiveRects).toEqual([
+      { x: 12, y: 24, width: 180, height: 32 },
+    ]);
+    expect(layout.iframeRects).toEqual([
+      {
+        url: 'https://pay.example/frame',
+        rect: { x: 0, y: 100, width: 400, height: 300 },
+      },
+    ]);
+    expect(resolveElementRef(goRef)?.id).toBe('go');
+  });
+
+  it('classifies snake_case/camelCase/textarea placeholder secrets and avoids all-zeros Luhn false positives', () => {
+    document.body.innerHTML = `
+      <input id="zeros" type="text" value="0000000000000000" aria-label="Account Padding" />
+      <input id="snake" type="text" name="user_password" value="s3cr3t" />
+      <input id="camel" type="text" name="clientSecret" value="cs_123" />
+      <textarea id="ta" placeholder="Enter your api_key"></textarea>
+    `;
+
+    const res = distillFrame({ frameId: 0 });
+    expect(res.skipped).toBe(false);
+    if (res.skipped) return;
+
+    const zerosEl = res.elements.find((e) => e.name === 'Account Padding');
+    expect(zerosEl?.sensitive).toBeUndefined();
+    expect(zerosEl?.value).toBe('0000000000000000');
+
+    const snakeEl = res.elements.find(
+      (e) => e.value === '[REDACTED]' && e.tag === 'input',
+    );
+    expect(snakeEl?.sensitiveReason).toBe('secret_field');
+
+    const redactedInputs = res.elements.filter((e) => e.sensitive);
+    expect(redactedInputs.length).toBeGreaterThanOrEqual(3);
+    const taEl = res.elements.find((e) => e.tag === 'textarea');
+    expect(taEl?.sensitive).toBe(true);
+    expect(taEl?.sensitiveReason).toBe('secret_field');
+  });
+
+  it('masks sensitive aria-label, placeholder, and treeNode name at extraction time before redactSnapshot and PromptFramer (INV-007)', () => {
+    document.body.innerHTML = `
+      <form>
+        <input id="pwd" type="password" aria-label="Secret: distinct-marker-1" placeholder="ph-secret" value="raw-pw" />
+        <textarea id="ta" name="api_key" aria-label="Key: distinct-marker-2">val</textarea>
+      </form>
+    `;
+
+    const res = distillFrame({ frameId: 0 });
+    expect(res.skipped).toBe(false);
+    if (res.skipped) return;
+
+    const pwdEl = res.elements.find((e) => e.inputType === 'password');
+    const taEl = res.elements.find((e) => e.tag === 'textarea');
+    expect(pwdEl?.sensitive).toBe(true);
+    expect(pwdEl?.name).toBe('');
+    expect(pwdEl?.placeholder).toBeUndefined();
+    expect(pwdEl?.value).toBe('[REDACTED]');
+    expect(taEl?.sensitive).toBe(true);
+    expect(taEl?.name).toBe('');
+    expect(taEl?.placeholder).toBeUndefined();
+    expect(taEl?.value).toBe('[REDACTED]');
+
+    const snapshotElements: SnapshotElement[] = res.elements.map((el) => ({
+      ref: el.ref,
+      frameId: el.frameId,
+      tagName: el.tag,
+      role: el.role,
+      inputType: el.inputType,
+      autocomplete: el.autocomplete,
+      accessibleName: el.name,
+      placeholder: el.placeholder,
+      value: el.value,
+      rect: el.rect,
+      sensitive: el.sensitive,
+    }));
+    const redacted = redactSnapshot(snapshotElements);
+    const framer = createPromptFramer();
+    const framed = framer.frameUntrusted(
+      'dom_snapshot',
+      JSON.stringify({ elements: redacted.redacted, tree: res.tree }),
+    );
+
+    const serializedElements = JSON.stringify(res.elements);
+    const serializedTree = JSON.stringify(res.tree);
+    const serializedRedacted = JSON.stringify(redacted.redacted);
+    for (const marker of [
+      'distinct-marker-1',
+      'ph-secret',
+      'distinct-marker-2',
+      'raw-pw',
+    ]) {
+      expect(serializedElements).not.toContain(marker);
+      expect(serializedTree).not.toContain(marker);
+      expect(serializedRedacted).not.toContain(marker);
+      expect(framed).not.toContain(marker);
+    }
+  });
+
+  it('sets fileInputs[].name to empty string unconditionally so file input aria-labels never leak (INV-007)', () => {
+    document.body.innerHTML = `
+      <input id="doc" type="file" aria-label="Upload secret-marker-file" accept=".pdf" />
+    `;
+
+    const res = distillFrame({ frameId: 0 });
+    expect(res.skipped).toBe(false);
+    if (res.skipped) return;
+
+    expect(res.fileInputs).toHaveLength(1);
+    expect(res.fileInputs[0]).toMatchObject({
+      ref: expect.stringMatching(/^f0_e\d+$/),
+      name: '',
+      accept: '.pdf',
+    });
+
+    const framer = createPromptFramer();
+    const framed = framer.frameUntrusted(
+      'dom_snapshot',
+      JSON.stringify({
+        elements: res.elements,
+        fileInputs: res.fileInputs,
+        tree: res.tree,
+      }),
+    );
+
+    expect(JSON.stringify(res.fileInputs)).not.toContain('secret-marker-file');
+    expect(JSON.stringify(res.elements)).not.toContain('secret-marker-file');
+    expect(JSON.stringify(res.tree)).not.toContain('secret-marker-file');
+    expect(framed).not.toContain('secret-marker-file');
   });
 });
