@@ -161,7 +161,7 @@ async function openSidebarBridge(bidi) {
     `(() => {
       const mm = document.getElementById('webext-panels-browser').messageManager;
       window.__sbPending = new Map(); window.__sbNextId = 1;
-      mm.addMessageListener('byok-e2e:res', (m) => { const e = window.__sbPending.get(m.data.id); if (!e) return; window.__sbPending.delete(m.data.id); e.error ? e.reject(new Error(m.data.error)) : e.resolve(m.data.value); });
+      mm.addMessageListener('byok-e2e:res', (m) => { const e = window.__sbPending.get(m.data.id); if (!e) return; window.__sbPending.delete(m.data.id); m.data.error ? e.reject(new Error(m.data.error)) : e.resolve(m.data.value); });
       mm.loadFrameScript('data:application/javascript,' + encodeURIComponent(${JSON.stringify(frameScript)}), false);
       window.__sbEval = (code) => new Promise((resolve, reject) => { const id = window.__sbNextId++; window.__sbPending.set(id, { resolve, reject }); mm.sendAsyncMessage('byok-e2e:eval', { id, code }); });
       return true;
