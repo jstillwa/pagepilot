@@ -95,7 +95,7 @@ const DEFAULT_SYSTEM_INSTRUCTIONS = [
 ].join('\n');
 
 const DIALOG_SECRET_ASSIGNMENT_RE =
-  /\b(password|passwd|passphrase|passcode|pin|secret|token|otp|totp|cvv|cvc|csc|api[_ -]?key|auth[_ -]?code|verification[_ -]?code)\s*(?:is|:|=)\s*([^\s,;]+)/gi;
+  /\b(password|passwd|passphrase|passcode|pin|secret|token|otp|totp|cvv|cvc|csc|api[_ -]?key|auth[_ -]?code|verification[_ -]?code|credential|recovery|seed|private[_ -]?key)\b\s*(?:is\b|:|=)[^\r\n]*/gi;
 
 export type CircuitBreakerReason =
   | 'MAX_TURNS_EXCEEDED'
@@ -822,6 +822,7 @@ interface ActiveRunState {
   readonly attachedTabs: Set<number>;
   readonly lastSnapshots: Map<number, PageSnapshot>;
   hasIncognitoTab: boolean;
+  lastKnownUrl: string;
   readonly abortController: AbortController;
   dnrManager: DnrPolicyManager | null;
 }
@@ -946,6 +947,9 @@ export class AgentOrchestrator {
     if (run) {
       if (tab.incognito === true) {
         run.hasIncognitoTab = true;
+      }
+      if (tab.url && /^https?:\/\//i.test(tab.url)) {
+        run.lastKnownUrl = tab.url;
       }
       run.attachedTabs.add(tabId);
       await run.driver.attachTab(tabId);
@@ -1130,6 +1134,7 @@ export class AgentOrchestrator {
         attachedTabs: new Set<number>(),
         lastSnapshots: new Map<number, PageSnapshot>(),
         hasIncognitoTab: false,
+        lastKnownUrl: '',
         abortController: new AbortController(),
         dnrManager: null,
       };
@@ -1204,6 +1209,7 @@ export class AgentOrchestrator {
         attachedTabs: new Set<number>(),
         lastSnapshots: new Map<number, PageSnapshot>(),
         hasIncognitoTab: checkpoint.hasIncognitoTab,
+        lastKnownUrl: '',
         abortController: new AbortController(),
         dnrManager: null,
       };
@@ -1789,13 +1795,20 @@ export class AgentOrchestrator {
           run.hasIncognitoTab = true;
         }
         if (tab.url) {
+          if (/^https?:\/\//i.test(tab.url)) {
+            run.lastKnownUrl = tab.url;
+          }
           return tab.url;
         }
       } catch {
         // Fall through to cached snapshot URL if tab lookup fails.
       }
     }
-    return run.lastSnapshots.get(activeTabId)?.url ?? '';
+    const cachedUrl = run.lastSnapshots.get(activeTabId)?.url ?? '';
+    if (cachedUrl && /^https?:\/\//i.test(cachedUrl)) {
+      run.lastKnownUrl = cachedUrl;
+    }
+    return cachedUrl;
   }
 
   private async executeValidatedTool(
@@ -2042,14 +2055,27 @@ export class AgentOrchestrator {
               run,
               activeTabId,
             );
-            const classification = classifyAction(
-              { pageUrl: currentTabUrl, targetUrl: url },
+            const effectivePageUrl = currentTabUrl || run.lastKnownUrl;
+            let classification = classifyAction(
+              { pageUrl: effectivePageUrl, targetUrl: url },
               {
                 action: 'manage_tabs',
-                pageUrl: currentTabUrl,
+                pageUrl: effectivePageUrl,
                 targetUrl: url,
               },
             );
+            if (
+              classification.level === 'allow' &&
+              url !== 'about:blank' &&
+              (!effectivePageUrl || !/^https?:\/\//i.test(effectivePageUrl))
+            ) {
+              classification = {
+                level: 'confirm',
+                reasons: ['CROSS_ORIGIN_NAVIGATION'],
+                summary: `User confirmation required: open new tab at ${redactUrl(url)} without an active origin`,
+                snapshot: classification.snapshot,
+              };
+            }
             const gate = await handleNavigationHitl(
               classification,
               url,
@@ -2163,6 +2189,9 @@ export class AgentOrchestrator {
               : undefined,
         });
         run.lastSnapshots.set(targetTabId, snapshot);
+        if (snapshot.url && /^https?:\/\//i.test(snapshot.url)) {
+          run.lastKnownUrl = snapshot.url;
+        }
 
         const redactedPayload = toRedactedSnapshotPayload(snapshot);
         const dialogMessages = snapshot.dialogEvents.map(
@@ -2324,6 +2353,9 @@ export class AgentOrchestrator {
               postNavDecision.detail ??
                 `Post-navigation URL "${redactUrl(navRes.url)}" is blocked by domain policy.`,
             );
+          }
+          if (/^https?:\/\//i.test(navRes.url)) {
+            run.lastKnownUrl = navRes.url;
           }
         }
         const safeNav = {

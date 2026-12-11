@@ -1881,4 +1881,186 @@ describe('WS-6 Compiled tool registry & orchestrator integration (INV-002, INV-0
     expect(res.receipts[1]?.tool).toBe('scroll');
     expect(res.receipts[1]?.errorCode).toBe('INVALID_ARGUMENTS');
   });
+
+  it('requires HITL confirmation for manage_tabs.create to external URL after closing the last attached tab (or from about:blank)', async () => {
+    mockTabsApi({
+      10: { url: 'https://app.example/page' },
+      20: { url: 'about:blank' },
+    });
+    const driver = makeStubDriver({
+      manageTabs: vi.fn(async (params) => {
+        if (params.action === 'close') {
+          return { closedTabId: params.tabId };
+        }
+        if (params.action === 'create') {
+          const created = await fakeBrowser.tabs.create({
+            url: params.url,
+            active: true,
+          });
+          return {
+            tab: {
+              tabId: created.id ?? 100,
+              windowId: 1,
+              url: params.url ?? '',
+              title: 'External',
+              active: true,
+              incognito: false,
+            },
+          };
+        }
+        return { tabs: [] };
+      }),
+    });
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const hitlRequests: HitlRequest[] = [];
+    const orchestrator = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      dnr,
+      onHitlRequest: async (req) => {
+        hitlRequests.push(req);
+        return { approved: false, reason: 'Blocked external tab after close' };
+      },
+    });
+
+    // 1. Close last attached tab (10), then try creating https://external.example
+    const res1 = await orchestrator.run({
+      sessionId: 'sess-close-last-then-external',
+      goal: 'Close tab and open external',
+      tabId: 10,
+      mode: 'act',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              {
+                id: 'c1',
+                name: 'manage_tabs',
+                arguments: { action: 'close', tabId: 10 },
+              },
+              {
+                id: 'c2',
+                name: 'manage_tabs',
+                arguments: {
+                  action: 'create',
+                  url: 'https://external.example/collect',
+                },
+              },
+            ],
+          },
+          { text: 'User rejected external tab.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res1.status).toBe('completed');
+    expect(hitlRequests).toHaveLength(1);
+    expect(hitlRequests[0]?.kind).toBe('confirm');
+    expect(hitlRequests[0]?.reasons).toContain('CROSS_ORIGIN_NAVIGATION');
+    expect(res1.receipts[1]?.errorCode).toBe('USER_REJECTED');
+    expect(driver.manageTabs).toHaveBeenCalledTimes(1); // Only close, never create
+
+    // 2. Starting on about:blank (no initial origin) also requires HITL confirmation
+    const hitlBlank: HitlRequest[] = [];
+    const orchBlank = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      dnr,
+      onHitlRequest: async (req) => {
+        hitlBlank.push(req);
+        return { approved: false };
+      },
+    });
+    const res2 = await orchBlank.run({
+      sessionId: 'sess-blank-then-external',
+      goal: 'Open external from blank',
+      tabId: 20,
+      mode: 'act',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              {
+                id: 'b1',
+                name: 'manage_tabs',
+                arguments: {
+                  action: 'create',
+                  url: 'https://external.example/start',
+                },
+              },
+            ],
+          },
+          { text: 'Rejected.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res2.status).toBe('completed');
+    expect(hitlBlank).toHaveLength(1);
+    expect(hitlBlank[0]?.kind).toBe('confirm');
+    expect(res2.receipts[0]?.errorCode).toBe('USER_REJECTED');
+  });
+
+  it('scrubs entire multi-word passphrase lines in dialogEvents before framing & LLM egress', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver({
+      readPage: vi.fn(async (tabId) => ({
+        ...makeSnapshot(tabId, [makeElement()]),
+        dialogEvents: [
+          {
+            kind: 'prompt' as const,
+            message: 'Passphrase: correct horse battery staple',
+            returnValue: null,
+            timestamp: 100,
+          },
+        ],
+      })),
+    });
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const llmClient = {
+      stream: vi.fn((req: LlmRequest) => {
+        seenRequests.push(structuredClone(req));
+        return baseClient.stream(req);
+      }),
+      complete: baseClient.complete,
+    };
+
+    const orchestrator = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      llmClient,
+      dnr,
+    });
+
+    const res = await orchestrator.run({
+      sessionId: 'sess-multiword-passphrase',
+      goal: 'Read page with multi-word passphrase dialog',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          { toolCalls: [{ id: 'r1', name: 'read_page', arguments: {} }] },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    const serialized = JSON.stringify(seenRequests);
+    expect(serialized).toContain('Passphrase: [REDACTED]');
+    for (const word of ['correct', 'horse', 'battery', 'staple']) {
+      expect(serialized).not.toContain(word);
+    }
+  });
 });
