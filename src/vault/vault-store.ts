@@ -39,6 +39,7 @@ export interface VaultMetadata {
   mode: VaultMode;
   autoLockMinutes: number;
   updatedAt: number;
+  allowUnrestrictedLocalStorage?: boolean;
 }
 
 export interface VaultStatus {
@@ -51,12 +52,14 @@ export interface VaultStatus {
 
 export interface ConvenienceModeOptions {
   explicitOptIn: boolean;
+  allowUnrestrictedLocalStorage?: boolean;
   preserveCredentials?: boolean;
   passphrase?: string;
 }
 
 export interface SetModeOptions {
   explicitOptIn?: boolean;
+  allowUnrestrictedLocalStorage?: boolean;
   passphrase?: string;
   preserveCredentials?: boolean;
 }
@@ -100,6 +103,17 @@ export class VaultOptInRequiredError extends Error {
   ) {
     super(message);
     this.name = 'VaultOptInRequiredError';
+  }
+}
+
+export class VaultLocalAccessLevelError extends Error {
+  readonly code = 'VAULT_LOCAL_ACCESS_LEVEL_ERROR' as const;
+
+  constructor(
+    message = 'Cannot enable unencrypted convenience mode without TRUSTED_CONTEXTS local storage access.',
+  ) {
+    super(message);
+    this.name = 'VaultLocalAccessLevelError';
   }
 }
 
@@ -179,8 +193,15 @@ function parseVaultMetadata(raw: unknown): VaultMetadata {
     typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt)
       ? record.updatedAt
       : 0;
+  const allowUnrestrictedLocalStorage =
+    record.allowUnrestrictedLocalStorage === true ? true : undefined;
 
-  return { mode, autoLockMinutes, updatedAt };
+  return {
+    mode,
+    autoLockMinutes,
+    updatedAt,
+    ...(allowUnrestrictedLocalStorage ? { allowUnrestrictedLocalStorage } : {}),
+  };
 }
 
 function cloneCredential(cred: ProviderCredential): ProviderCredential {
@@ -228,8 +249,29 @@ async function applyTrustedContextsAccessLevel(
     await area.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
     return true;
   } catch {
-    // Firefox lacks storage.local.setAccessLevel and test fakes may leave it unimplemented.
     return false;
+  }
+}
+
+async function ensureLocalConvenienceAccessLevel(
+  area: Pick<StorageAreaLike, 'setAccessLevel'>,
+  allowUnrestrictedLocalStorage?: boolean,
+): Promise<void> {
+  if (typeof area.setAccessLevel === 'function') {
+    try {
+      await area.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+      return;
+    } catch {
+      throw new VaultLocalAccessLevelError(
+        'Failed to restrict storage.local to TRUSTED_CONTEXTS; refusing unencrypted convenience mode.',
+      );
+    }
+  }
+
+  if (allowUnrestrictedLocalStorage !== true) {
+    throw new VaultLocalAccessLevelError(
+      'storage.local.setAccessLevel is unavailable in this browser; explicit allowUnrestrictedLocalStorage consent is required because storage.local is readable by content scripts.',
+    );
   }
 }
 
@@ -277,8 +319,14 @@ export class VaultStore {
     return isVaultData(raw) ? cloneVaultData(raw) : null;
   }
 
-  private async writeConvenienceData(data: VaultData): Promise<void> {
-    await applyTrustedContextsAccessLevel(this.local);
+  private async writeConvenienceData(
+    data: VaultData,
+    allowUnrestrictedLocalStorage?: boolean,
+  ): Promise<void> {
+    await ensureLocalConvenienceAccessLevel(
+      this.local,
+      allowUnrestrictedLocalStorage,
+    );
     await this.local.set({ [VAULT_CONVENIENCE_KEY]: cloneVaultData(data) });
   }
 
@@ -390,7 +438,6 @@ export class VaultStore {
       iterations: PBKDF2_ITERATIONS,
     };
 
-    await this.local.remove(VAULT_CONVENIENCE_KEY);
     await this.local.set({
       [VAULT_CIPHERTEXT_KEY]: envelope,
       [VAULT_META_KEY]: {
@@ -400,6 +447,7 @@ export class VaultStore {
       } satisfies VaultMetadata,
     });
     await this.writeSessionData(normalized);
+    await this.local.remove(VAULT_CONVENIENCE_KEY);
     await this.scheduleAutoLock(meta.autoLockMinutes);
   }
 
@@ -517,29 +565,37 @@ export class VaultStore {
     }
 
     if (mode === 'convenience') {
+      await ensureLocalConvenienceAccessLevel(
+        this.local,
+        options.allowUnrestrictedLocalStorage,
+      );
+      await this.local.set({
+        [VAULT_CONVENIENCE_KEY]: cloneVaultData(currentData),
+        [VAULT_META_KEY]: {
+          mode: 'convenience',
+          autoLockMinutes: meta.autoLockMinutes,
+          updatedAt: Date.now(),
+          ...(options.allowUnrestrictedLocalStorage === true
+            ? { allowUnrestrictedLocalStorage: true }
+            : {}),
+        } satisfies VaultMetadata,
+      });
       this.activeKeyContext = null;
-      await applyTrustedContextsAccessLevel(this.local);
       await this.local.remove(VAULT_CIPHERTEXT_KEY);
       await this.clearSessionData();
       await this.alarms.clear(VAULT_AUTOLOCK_ALARM);
-      await this.writeConvenienceData(currentData);
-      await this.writeMetadata({
-        mode: 'convenience',
-        autoLockMinutes: meta.autoLockMinutes,
-        updatedAt: Date.now(),
-      });
       return;
     }
 
     if (mode === 'session') {
-      this.activeKeyContext = null;
-      await this.local.remove([VAULT_CIPHERTEXT_KEY, VAULT_CONVENIENCE_KEY]);
+      await this.writeSessionData(currentData);
       await this.writeMetadata({
         mode: 'session',
         autoLockMinutes: meta.autoLockMinutes,
         updatedAt: Date.now(),
       });
-      await this.writeSessionData(currentData);
+      this.activeKeyContext = null;
+      await this.local.remove([VAULT_CIPHERTEXT_KEY, VAULT_CONVENIENCE_KEY]);
       await this.scheduleAutoLock(meta.autoLockMinutes);
       return;
     }
@@ -610,7 +666,7 @@ export class VaultStore {
     const meta = await this.readMetadata();
 
     if (mode === 'convenience') {
-      await this.writeConvenienceData(data);
+      await this.writeConvenienceData(data, meta.allowUnrestrictedLocalStorage);
       return;
     }
 

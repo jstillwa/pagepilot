@@ -7,6 +7,7 @@ import {
   VAULT_CONVENIENCE_KEY,
   VAULT_META_KEY,
   VAULT_SESSION_KEY,
+  VaultLocalAccessLevelError,
   VaultLockedError,
   VaultOptInRequiredError,
   VaultReauthRequiredError,
@@ -256,6 +257,112 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
     expect((await store.getCredential('openai-responses'))?.apiKey).toBe(
       'sk-preserved',
     );
+  });
+
+  it('fails closed when storage.local.setAccessLevel exists and rejects', async () => {
+    vi.spyOn(fakeBrowser.storage.local, 'setAccessLevel').mockRejectedValue(
+      new Error('TRUSTED_CONTEXTS rejected'),
+    );
+
+    const store = new VaultStore();
+    await store.initializeVault('vault-pass');
+    await store.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'sk-must-stay-encrypted',
+    });
+
+    const beforeCiphertext =
+      await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+
+    await expect(
+      store.setMode('convenience', {
+        explicitOptIn: true,
+        allowUnrestrictedLocalStorage: true,
+        preserveCredentials: true,
+      }),
+    ).rejects.toBeInstanceOf(VaultLocalAccessLevelError);
+
+    const localDump = await fakeBrowser.storage.local.get(null);
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeUndefined();
+    expect(localDump[VAULT_CIPHERTEXT_KEY]).toEqual(
+      beforeCiphertext[VAULT_CIPHERTEXT_KEY],
+    );
+    expect(localDump[VAULT_META_KEY]).toMatchObject({ mode: 'vault' });
+  });
+
+  it('requires allowUnrestrictedLocalStorage consent when storage.local.setAccessLevel is unavailable (Firefox)', async () => {
+    const firefoxLocal = {
+      get: fakeBrowser.storage.local.get.bind(fakeBrowser.storage.local),
+      set: fakeBrowser.storage.local.set.bind(fakeBrowser.storage.local),
+      remove: fakeBrowser.storage.local.remove.bind(fakeBrowser.storage.local),
+    };
+    const store = new VaultStore({ localStorage: firefoxLocal });
+    await store.initializeVault('ff-pass');
+    await store.setCredential({
+      providerId: 'anthropic',
+      apiKey: 'sk-ff-secret',
+    });
+
+    const beforeCiphertext =
+      await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+
+    await expect(
+      store.setMode('convenience', {
+        explicitOptIn: true,
+        preserveCredentials: true,
+      }),
+    ).rejects.toBeInstanceOf(VaultLocalAccessLevelError);
+
+    const afterRejected = await fakeBrowser.storage.local.get(null);
+    expect(afterRejected[VAULT_CONVENIENCE_KEY]).toBeUndefined();
+    expect(afterRejected[VAULT_CIPHERTEXT_KEY]).toEqual(
+      beforeCiphertext[VAULT_CIPHERTEXT_KEY],
+    );
+
+    await store.setMode('convenience', {
+      explicitOptIn: true,
+      allowUnrestrictedLocalStorage: true,
+      preserveCredentials: true,
+    });
+    expect((await store.getCredential('anthropic'))?.apiKey).toBe(
+      'sk-ff-secret',
+    );
+    await store.setCredential({
+      providerId: 'gemini',
+      apiKey: 'AIza-ff-2',
+    });
+    expect((await store.getCredential('gemini'))?.apiKey).toBe('AIza-ff-2');
+  });
+
+  it('preserves old VAULT_CIPHERTEXT_KEY if writing target storage fails during setMode', async () => {
+    const store = new VaultStore();
+    await store.initializeVault('preserve-atomic-pass');
+    await store.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'sk-atomic',
+    });
+
+    const beforeCiphertext =
+      await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+
+    const sessionSetSpy = vi
+      .spyOn(fakeBrowser.storage.session, 'set')
+      .mockRejectedValueOnce(new Error('session quota exceeded'));
+
+    await expect(
+      store.setMode('session', { preserveCredentials: true }),
+    ).rejects.toThrow('session quota exceeded');
+
+    sessionSetSpy.mockRestore();
+
+    const afterFailedSwitch = await fakeBrowser.storage.local.get([
+      VAULT_CIPHERTEXT_KEY,
+      VAULT_META_KEY,
+    ]);
+    expect(afterFailedSwitch[VAULT_CIPHERTEXT_KEY]).toEqual(
+      beforeCiphertext[VAULT_CIPHERTEXT_KEY],
+    );
+    expect(afterFailedSwitch[VAULT_META_KEY]).toMatchObject({ mode: 'vault' });
   });
 
   it('guards against prototype-pollution providerIds', async () => {
