@@ -31,10 +31,13 @@ pnpm build:edge
 pnpm build:firefox
 ```
 
-Run the live Chrome end-to-end smoke suite against `.output/chrome-mv3/` (requires `/usr/bin/google-chrome`, plus `Xvfb` and `xdotool` on headless Linux):
+Run the live cross-browser end-to-end smoke suites against the built `.output/` bundles (verified on Google Chrome `155.0.8059.39`, Microsoft Edge `159.0.4402.55`, and Mozilla Firefox `162.0`; requires `Xvfb` and `xdotool` on headless Linux):
 
 ```bash
-timeout 180 node scripts/e2e-chrome.mjs
+pnpm e2e:chrome   # timeout 180 node scripts/e2e-chrome.mjs
+pnpm e2e:edge     # timeout 180 node scripts/e2e-edge.mjs
+pnpm e2e:firefox  # timeout 180 node scripts/e2e-firefox.mjs
+pnpm e2e:all
 ```
 
 See `SOURCE_CODE_REVIEW.md` for Mozilla Add-ons (AMO) reproducible build verification.
@@ -86,8 +89,9 @@ See `SOURCE_CODE_REVIEW.md` for Mozilla Add-ons (AMO) reproducible build verific
 
 Local servers often reject browser extension requests with `HTTP 403` because of the `chrome-extension://` or `moz-extension://` `Origin` header:
 
-1. In the Side Panel **Settings** drawer, select **Ollama (Local)** (or LM Studio / `llama.cpp`) and click **Enable Localhost Origin-Strip Rule** to grant `http://localhost/*` permission and register the `declarativeNetRequest` header rule.
-2. If `HTTP 403` persists (for example in Firefox if `Origin` stripping is blocked on extension-initiated fetches), start Ollama with explicit extension origin allowances:
+1. In the Side Panel **Settings** drawer, select **Ollama (Local)** (or LM Studio / `llama.cpp`) and click **Enable Localhost Origin-Strip Rule** to grant `http://localhost/*` permission and register the `declarativeNetRequest` `modifyHeaders` rule (`initiatorDomains` scoped to the extension origin, stripping `Origin` on `xmlhttprequest` calls).
+2. **Empirical Firefox 162 verification:** Live E2E testing on Mozilla Firefox `162.0` (`pnpm e2e:firefox`) confirmed that pre-rule `fetch()` requests from `moz-extension://` send the `Origin` header and receive `HTTP 403` (triggering the in-panel `OLLAMA_ORIGINS` diagnostic), and that Firefox `162.0` **does** honor the extension's `declarativeNetRequest` `modifyHeaders` rule on extension-originated `fetch()` requests (stripping `Origin` to `null` and returning `HTTP 200`).
+3. If `HTTP 403` persists (for example when the DNR rule is disabled or in older browser builds), start Ollama with explicit extension origin allowances:
 
 ```bash
 OLLAMA_ORIGINS="chrome-extension://*,moz-extension://*" ollama serve
