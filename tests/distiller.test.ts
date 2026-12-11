@@ -359,4 +359,28 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
     expect(JSON.stringify(res.elements)).not.toContain('synthetic-secret-123');
     expect(JSON.stringify(res.elements)).not.toContain('tok_live_999999');
   });
+
+  it('does not treat Gecko display:inline or zero-client-box elements with non-zero scrollHeight/scrollWidth as scroll containers', () => {
+    document.body.innerHTML = `
+      <label for="display-name" style="display: inline">Display Name</label>
+      <input id="display-name" type="text" value="" />
+      <custom-widget id="widget" style="display: inline">Trigger</custom-widget>
+    `;
+
+    const label = document.querySelector('label') as HTMLElement;
+    const widget = document.getElementById('widget') as HTMLElement;
+    for (const el of [label, widget]) {
+      Object.defineProperty(el, 'scrollHeight', { value: 22 });
+      Object.defineProperty(el, 'scrollWidth', { value: 115 });
+      Object.defineProperty(el, 'clientHeight', { value: 0 });
+      Object.defineProperty(el, 'clientWidth', { value: 0 });
+    }
+
+    const res = distillFrame({ frameId: 0 });
+    expect(res.skipped).toBe(false);
+    if (res.skipped) return;
+
+    expect(res.elements.map((e) => e.tag)).toEqual(['input']);
+    expect(res.scrollContainers).toEqual([]);
+  });
 });

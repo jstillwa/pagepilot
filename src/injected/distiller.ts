@@ -307,6 +307,10 @@ export function distillFrame(
 
   const getScrollMetrics = (el: Element): ScrollMetrics | null => {
     const style = getStyle(el);
+    if (style?.display === 'inline') {
+      return null;
+    }
+
     const overflowY = style?.overflowY || '';
     const overflowX = style?.overflowX || '';
     const isScrollStyled =
@@ -321,10 +325,16 @@ export function distillFrame(
     const clientHeight = el.clientHeight || 0;
     const scrollWidth = el.scrollWidth || 0;
     const clientWidth = el.clientWidth || 0;
-    const canScrollY = scrollHeight > clientHeight + 1;
-    const canScrollX = scrollWidth > clientWidth + 1;
+    // Gecko reports non-zero scrollHeight/scrollWidth on non-replaced inline or
+    // zero-clientHeight boxes where clientHeight/clientWidth is 0.
+    const canScrollY = clientHeight > 0 && scrollHeight > clientHeight + 1;
+    const canScrollX = clientWidth > 0 && scrollWidth > clientWidth + 1;
 
     if (!isScrollStyled && !(canScrollY || canScrollX)) {
+      return null;
+    }
+
+    if (isScrollStyled && clientHeight === 0 && clientWidth === 0) {
       return null;
     }
 
@@ -338,9 +348,9 @@ export function distillFrame(
       clientHeight,
       clientWidth,
       canScrollUp: scrollTop > 0,
-      canScrollDown: scrollTop + clientHeight < scrollHeight - 1,
+      canScrollDown: canScrollY && scrollTop + clientHeight < scrollHeight - 1,
       canScrollLeft: scrollLeft > 0,
-      canScrollRight: scrollLeft + clientWidth < scrollWidth - 1,
+      canScrollRight: canScrollX && scrollLeft + clientWidth < scrollWidth - 1,
     };
   };
 
