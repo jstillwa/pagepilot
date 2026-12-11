@@ -205,6 +205,7 @@ describe('WS-2 HostPermissionManager and Ollama DNR helper', () => {
       },
       condition: {
         urlFilter: '|http://localhost:11434/*',
+        initiatorDomains: ['test-extension-id'],
         resourceTypes: ['xmlhttprequest'],
       },
     });
@@ -230,6 +231,7 @@ describe('WS-2 HostPermissionManager and Ollama DNR helper', () => {
           id: OLLAMA_ORIGIN_STRIP_RULE_ID,
           condition: {
             urlFilter: '|http://127.0.0.1:11434/*',
+            initiatorDomains: ['1234-abcd'],
             resourceTypes: ['xmlhttprequest'],
           },
         }),
@@ -246,6 +248,13 @@ describe('WS-2 HostPermissionManager and Ollama DNR helper', () => {
     expect(() =>
       buildOllamaOriginStripRule('https://api.openai.com/v1'),
     ).toThrow(/non-loopback/);
+    expect(() =>
+      buildOllamaOriginStripRule(
+        'http://localhost:11434/v1',
+        OLLAMA_ORIGIN_STRIP_RULE_ID,
+        'https://evil.example.com',
+      ),
+    ).toThrow(/Unsupported extension initiator protocol/);
 
     dnrMock.updateDynamicRules.mockRejectedValueOnce(
       new Error('DNR modifyHeaders unsupported'),

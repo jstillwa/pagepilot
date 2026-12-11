@@ -1,6 +1,8 @@
 import { type Browser, browser } from 'wxt/browser';
 import {
+  decryptJsonWithKey,
   decryptVaultJson,
+  decryptWithKey,
   deriveVaultKey,
   type EncryptedVaultEnvelope,
   encryptVaultJson,
@@ -424,15 +426,15 @@ export class VaultStore {
     }
 
     const parsed = parseEncryptedEnvelope(ciphertext);
-    const data = await decryptVaultJson<VaultData>(ciphertext, passphrase);
-    const normalized = isVaultData(data)
-      ? cloneVaultData(data)
-      : createEmptyVaultData();
     const key = await deriveVaultKey(
       passphrase,
       parsed.salt,
       parsed.iterations,
     );
+    const data = await decryptJsonWithKey<VaultData>(ciphertext, key);
+    const normalized = isVaultData(data)
+      ? cloneVaultData(data)
+      : createEmptyVaultData();
 
     this.activeKeyContext = {
       key,
@@ -481,6 +483,15 @@ export class VaultStore {
   }
 
   async setMode(mode: VaultMode, options: SetModeOptions = {}): Promise<void> {
+    if (mode === 'convenience' && options.explicitOptIn !== true) {
+      throw new VaultOptInRequiredError();
+    }
+    if (mode === 'vault' && !options.passphrase) {
+      throw new Error(
+        'Switching to passphrase-locked vault mode requires a passphrase.',
+      );
+    }
+
     const meta = await this.readMetadata();
     const preserve = options.preserveCredentials ?? false;
 
@@ -493,16 +504,19 @@ export class VaultStore {
         const sessionData = await this.readSessionData();
         if (sessionData) {
           currentData = sessionData;
-        } else if (meta.mode === 'vault' && options.passphrase) {
-          currentData = await this.unlock(options.passphrase);
+        } else if (meta.mode === 'vault') {
+          const ciphertext = await this.readCiphertext();
+          if (ciphertext) {
+            if (!options.passphrase) {
+              throw new VaultLockedError();
+            }
+            currentData = await this.unlock(options.passphrase);
+          }
         }
       }
     }
 
     if (mode === 'convenience') {
-      if (options.explicitOptIn !== true) {
-        throw new VaultOptInRequiredError();
-      }
       this.activeKeyContext = null;
       await applyTrustedContextsAccessLevel(this.local);
       await this.local.remove(VAULT_CIPHERTEXT_KEY);
@@ -530,12 +544,7 @@ export class VaultStore {
       return;
     }
 
-    if (!options.passphrase) {
-      throw new Error(
-        'Switching to passphrase-locked vault mode requires a passphrase.',
-      );
-    }
-    await this.initializeVault(options.passphrase, currentData);
+    await this.initializeVault(options.passphrase as string, currentData);
   }
 
   async changePassphrase(
@@ -613,19 +622,42 @@ export class VaultStore {
 
     let envelope: EncryptedVaultEnvelope;
     if (passphrase) {
-      const salt = generateSalt();
-      const key = await deriveVaultKey(passphrase, salt, PBKDF2_ITERATIONS);
-      envelope = await encryptWithKey(
-        JSON.stringify(data),
-        key,
-        salt,
-        PBKDF2_ITERATIONS,
-      );
-      this.activeKeyContext = {
-        key,
-        salt,
-        iterations: PBKDF2_ITERATIONS,
-      };
+      const existingCiphertext = await this.readCiphertext();
+      if (existingCiphertext) {
+        const parsed = parseEncryptedEnvelope(existingCiphertext);
+        const key = await deriveVaultKey(
+          passphrase,
+          parsed.salt,
+          parsed.iterations,
+        );
+        // Verify supplied passphrase matches the existing vault before overwriting it.
+        await decryptWithKey(existingCiphertext, key);
+        envelope = await encryptWithKey(
+          JSON.stringify(data),
+          key,
+          parsed.salt,
+          parsed.iterations,
+        );
+        this.activeKeyContext = {
+          key,
+          salt: parsed.salt,
+          iterations: parsed.iterations,
+        };
+      } else {
+        const salt = generateSalt();
+        const key = await deriveVaultKey(passphrase, salt, PBKDF2_ITERATIONS);
+        envelope = await encryptWithKey(
+          JSON.stringify(data),
+          key,
+          salt,
+          PBKDF2_ITERATIONS,
+        );
+        this.activeKeyContext = {
+          key,
+          salt,
+          iterations: PBKDF2_ITERATIONS,
+        };
+      }
     } else if (this.activeKeyContext) {
       envelope = await encryptWithKey(
         JSON.stringify(data),

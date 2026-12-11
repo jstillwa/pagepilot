@@ -323,6 +323,18 @@ export async function decryptWithKey(
   return decryptParsedWithKey(parsed, key);
 }
 
+export async function decryptJsonWithKey<T>(
+  envelope: unknown,
+  key: CryptoKey,
+): Promise<T> {
+  const plaintext = await decryptWithKey(envelope, key);
+  try {
+    return JSON.parse(plaintext) as T;
+  } catch {
+    throw new VaultCorruptError('Decrypted vault payload is not valid JSON.');
+  }
+}
+
 export async function encryptVaultText(
   plaintext: string,
   passphrase: string,

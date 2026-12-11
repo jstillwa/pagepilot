@@ -54,9 +54,14 @@ export interface DeclarativeNetRequestLike {
   }): Promise<Browser.declarativeNetRequest.Rule[]>;
 }
 
+export interface RuntimeLike {
+  getURL(path: string): string;
+}
+
 export interface HostPermissionDependencies {
   permissions?: PermissionsLike;
   declarativeNetRequest?: DeclarativeNetRequestLike;
+  runtime?: RuntimeLike;
 }
 
 function getSanitizedErrorMessage(err: unknown): string {
@@ -94,9 +99,35 @@ export function getOllamaOriginsHint(extensionOrigin?: string): string {
   ].join('\n');
 }
 
+export function extractExtensionInitiatorDomain(
+  extensionOriginOrUrl?: string,
+): string {
+  const raw = extensionOriginOrUrl ?? browser.runtime.getURL('/');
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error('Extension origin is not a valid URL.');
+  }
+  if (
+    parsed.protocol !== 'chrome-extension:' &&
+    parsed.protocol !== 'moz-extension:' &&
+    parsed.protocol !== 'extension:'
+  ) {
+    throw new Error(
+      `Unsupported extension initiator protocol "${parsed.protocol}".`,
+    );
+  }
+  if (!parsed.hostname) {
+    throw new Error('Extension origin must include a hostname.');
+  }
+  return parsed.hostname;
+}
+
 export function buildOllamaOriginStripRule(
   baseUrl = 'http://localhost:11434/v1',
   ruleId = OLLAMA_ORIGIN_STRIP_RULE_ID,
+  extensionOrigin?: string,
 ): Browser.declarativeNetRequest.Rule {
   if (!Number.isInteger(ruleId) || ruleId < 1) {
     throw new Error('DNR rule ID must be an integer >= 1.');
@@ -109,6 +140,8 @@ export function buildOllamaOriginStripRule(
       `Refusing to strip Origin header for non-loopback host "${parsed.hostname}".`,
     );
   }
+
+  const initiatorDomain = extractExtensionInitiatorDomain(extensionOrigin);
 
   return {
     id: ruleId,
@@ -124,6 +157,7 @@ export function buildOllamaOriginStripRule(
     },
     condition: {
       urlFilter: `|${parsed.origin}/*`,
+      initiatorDomains: [initiatorDomain],
       resourceTypes: ['xmlhttprequest'],
     },
   };
@@ -138,11 +172,13 @@ export function isAllowedOriginMatchPattern(pattern: string): boolean {
 export class HostPermissionManager {
   private readonly permissions: PermissionsLike;
   private readonly declarativeNetRequest?: DeclarativeNetRequestLike;
+  private readonly runtime: RuntimeLike;
 
   constructor(deps: HostPermissionDependencies = {}) {
     this.permissions = deps.permissions ?? browser.permissions;
     this.declarativeNetRequest =
       deps.declarativeNetRequest ?? browser.declarativeNetRequest;
+    this.runtime = deps.runtime ?? browser.runtime;
   }
 
   async hasOriginPermission(originPattern: string): Promise<boolean> {
@@ -275,7 +311,8 @@ export class HostPermissionManager {
     options: { ruleId?: number; extensionOrigin?: string } = {},
   ): Promise<OllamaDnrResult> {
     const ruleId = options.ruleId ?? OLLAMA_ORIGIN_STRIP_RULE_ID;
-    const rule = buildOllamaOriginStripRule(baseUrl, ruleId);
+    const extensionUrl = options.extensionOrigin ?? this.runtime.getURL('/');
+    const rule = buildOllamaOriginStripRule(baseUrl, ruleId, extensionUrl);
     const urlFilter = rule.condition.urlFilter ?? '';
     const fallbackHint = getOllamaOriginsHint(options.extensionOrigin);
 

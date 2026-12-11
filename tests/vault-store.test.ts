@@ -63,7 +63,9 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
       VaultWrongPassphraseError,
     );
 
+    const deriveSpy = vi.spyOn(crypto.subtle, 'deriveKey');
     await store.unlock('master-pass-1');
+    expect(deriveSpy).toHaveBeenCalledTimes(1);
     const restored = await store.getCredential('openai-responses');
     expect(restored?.apiKey).toBe('sk-live-secret-999');
   });
@@ -86,10 +88,28 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
       store2.setCredential({ providerId: 'gemini', apiKey: 'AIza-test' }),
     ).rejects.toBeInstanceOf(VaultReauthRequiredError);
 
+    const beforeAttempt =
+      await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+    await expect(
+      store2.setCredential(
+        { providerId: 'gemini', apiKey: 'AIza-test' },
+        { passphrase: 'wrong-typo-passphrase' },
+      ),
+    ).rejects.toBeInstanceOf(VaultWrongPassphraseError);
+    const afterFailedAttempt =
+      await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+    expect(afterFailedAttempt[VAULT_CIPHERTEXT_KEY]).toEqual(
+      beforeAttempt[VAULT_CIPHERTEXT_KEY],
+    );
+
     await store2.setCredential(
       { providerId: 'gemini', apiKey: 'AIza-test' },
       { passphrase: 'panel-pass' },
     );
+    expect((await store2.getCredential('gemini'))?.apiKey).toBe('AIza-test');
+
+    await store2.lock();
+    await store2.unlock('panel-pass');
     expect((await store2.getCredential('gemini'))?.apiKey).toBe('AIza-test');
   });
 
@@ -197,6 +217,44 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
     await store.unlock('new-pass');
     expect((await store.getCredential('anthropic'))?.apiKey).toBe(
       'sk-ant-rotate',
+    );
+  });
+
+  it('throws VaultLockedError and preserves ciphertext when setMode requests preserveCredentials while locked', async () => {
+    const store = new VaultStore();
+    await store.initializeVault('keep-me-pass');
+    await store.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'sk-preserved',
+    });
+    await store.lock();
+
+    const beforeSwitch =
+      await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+
+    await expect(
+      store.setMode('session', { preserveCredentials: true }),
+    ).rejects.toBeInstanceOf(VaultLockedError);
+
+    await expect(
+      store.setMode('convenience', {
+        explicitOptIn: true,
+        preserveCredentials: true,
+      }),
+    ).rejects.toBeInstanceOf(VaultLockedError);
+
+    const afterSwitch = await fakeBrowser.storage.local.get([
+      VAULT_CIPHERTEXT_KEY,
+      VAULT_META_KEY,
+    ]);
+    expect(afterSwitch[VAULT_CIPHERTEXT_KEY]).toEqual(
+      beforeSwitch[VAULT_CIPHERTEXT_KEY],
+    );
+    expect(afterSwitch[VAULT_META_KEY]).toMatchObject({ mode: 'vault' });
+
+    await store.unlock('keep-me-pass');
+    expect((await store.getCredential('openai-responses'))?.apiKey).toBe(
+      'sk-preserved',
     );
   });
 
