@@ -647,6 +647,78 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
     expect(JSON.stringify(localDump)).not.toContain('AIza-queued-blocked');
   });
 
+  it('does not leak plaintext into storage.session when locked-vault setMode(convenience) fails preflight', async () => {
+    vi.spyOn(fakeBrowser.storage.local, 'setAccessLevel').mockRejectedValue(
+      new Error('TRUSTED_CONTEXTS rejected'),
+    );
+
+    const store = new VaultStore();
+    await store.initializeVault('locked-leak-pass');
+    await store.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'sk-never-leak-to-session',
+    });
+    await store.lock();
+
+    const beforeCiphertext =
+      await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+
+    await expect(
+      store.setMode('convenience', {
+        explicitOptIn: true,
+        preserveCredentials: true,
+        passphrase: 'locked-leak-pass',
+      }),
+    ).rejects.toBeInstanceOf(VaultLocalAccessLevelError);
+
+    const sessionDump = await fakeBrowser.storage.session.get(null);
+    expect(sessionDump[VAULT_SESSION_KEY]).toBeUndefined();
+    expect(JSON.stringify(sessionDump)).not.toContain(
+      'sk-never-leak-to-session',
+    );
+
+    const localDump = await fakeBrowser.storage.local.get(null);
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeUndefined();
+    expect(localDump[VAULT_CIPHERTEXT_KEY]).toEqual(
+      beforeCiphertext[VAULT_CIPHERTEXT_KEY],
+    );
+    expect(localDump[VAULT_META_KEY]).toMatchObject({ mode: 'vault' });
+
+    const status = await store.getStatus();
+    expect(status.locked).toBe(true);
+  });
+
+  it('notifies onStatusChanged subscribers and unsubscribes cleanly', async () => {
+    const store = new VaultStore();
+    const listener = vi.fn();
+    const unsubscribe = store.onStatusChanged(listener);
+
+    await store.initializeVault('status-watch-pass');
+    expect(listener).toHaveBeenCalled();
+
+    const countAfterInit = listener.mock.calls.length;
+    await store.lock();
+    expect(listener.mock.calls.length).toBeGreaterThan(countAfterInit);
+
+    const countAfterLock = listener.mock.calls.length;
+    unsubscribe();
+    await store.unlock('status-watch-pass');
+    expect(listener.mock.calls.length).toBe(countAfterLock);
+  });
+
+  it('keeps touchAutoLock lock-safe against concurrent lock()', async () => {
+    const store = new VaultStore();
+    await store.setAutoLockMinutes(10);
+    await store.initializeVault('locksafe-pass');
+
+    await Promise.all([store.touchAutoLock(), store.lock()]);
+
+    const status = await store.getStatus();
+    expect(status.locked).toBe(true);
+    const alarm = await fakeBrowser.alarms.get(VAULT_AUTOLOCK_ALARM);
+    expect(alarm).toBeUndefined();
+  });
+
   it('guards against prototype-pollution providerIds', async () => {
     const store = new VaultStore();
     await store.setMode('session');
