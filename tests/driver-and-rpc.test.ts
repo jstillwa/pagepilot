@@ -3,6 +3,7 @@ import { fakeBrowser } from 'wxt/testing/fake-browser';
 import { registerBackgroundRpc } from '../entrypoints/background';
 import {
   CONTROL_RPC_CHANNEL,
+  handleControlRpc,
   handleToolRpc,
   RPC_CHANNEL,
   SessionModeStore,
@@ -12,9 +13,12 @@ import {
   type OffscreenCanvasLike,
   processScreenshotDataUrl,
 } from '../src/driver/screenshot';
+import { parseToolPayload } from '../src/driver/tool-contract';
 import {
   type BrowserDriver,
+  COMPILED_TOOLS,
   MUTATING_TOOLS,
+  READ_ONLY_TOOLS,
   type RpcResponse,
 } from '../src/driver/types';
 import {
@@ -709,7 +713,6 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
 
   it('enforces INV-002, INV-003 authoritative session mode, and positive sender checks via fakeBrowser RPC', async () => {
     const stubDriver: BrowserDriver = {
-      name: 'stub',
       attachTab: vi.fn(async () => {}),
       detachTab: vi.fn(async () => {}),
       getAttachedTabs: () => new Set<number>(),
@@ -744,7 +747,6 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
         inverseScale: 1,
         maskedRectCount: 0,
       })),
-      readDialogEvents: vi.fn(async () => []),
     };
 
     const sendWithSender = (
@@ -922,7 +924,7 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
       if (!evilSenderRes.ok) {
         expect(evilSenderRes.error.code).toBe('UNAUTHORIZED_SENDER');
       }
-      expect(sessionStore.getMode('sess-other')).toBe('read');
+      expect(await sessionStore.getMode('sess-other')).toBe('read');
 
       // fakeBrowser.runtime.sendMessage passes empty {} sender -> rejected by positive check
       const emptySenderRes = (await fakeBrowser.runtime.sendMessage({
@@ -1175,5 +1177,166 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
       driver.navigate({ tabId: 33, url: 'https://example.com/next' }),
     ).rejects.toThrow('Tab closed');
     expect(removeCompletedSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists SessionModeStore across SW restarts via TRUSTED_CONTEXTS storage.session, wires attach_tab/detach_tab/clear_session, and rejects get_session_mode', async () => {
+    const setAccessLevelSpy = vi.spyOn(
+      fakeBrowser.storage.session,
+      'setAccessLevel',
+    );
+    const store1 = new SessionModeStore();
+    await store1.setMode('sess-sw', 'act');
+    expect(setAccessLevelSpy).toHaveBeenCalledWith({
+      accessLevel: 'TRUSTED_CONTEXTS',
+    });
+
+    // Simulate MV3 service worker restart with a fresh SessionModeStore instance
+    const store2 = new SessionModeStore();
+    expect(await store2.getMode('sess-sw')).toBe('act');
+    expect(await store2.getMode('sess-unknown')).toBe('read');
+
+    const attachTab = vi.fn(async () => {});
+    const detachTab = vi.fn(async () => {});
+    const stubDriver: BrowserDriver = {
+      attachTab,
+      detachTab,
+      getAttachedTabs: () => new Set<number>(),
+      readPage: vi.fn(),
+      actuate: vi.fn(),
+      navigate: vi.fn(),
+      manageTabs: vi.fn(),
+      captureView: vi.fn(),
+    };
+
+    const attachRes = await handleControlRpc(
+      { id: 'c-attach', action: 'attach_tab', sessionId: 'sess-sw', tabId: 7 },
+      store2,
+      stubDriver,
+    );
+    expect(attachRes).toEqual({
+      id: 'c-attach',
+      ok: true,
+      result: { sessionId: 'sess-sw', tabId: 7, attached: true },
+    });
+    expect(attachTab).toHaveBeenCalledWith(7);
+
+    const detachRes = await handleControlRpc(
+      { id: 'c-detach', action: 'detach_tab', sessionId: 'sess-sw', tabId: 7 },
+      store2,
+      stubDriver,
+    );
+    expect(detachRes).toEqual({
+      id: 'c-detach',
+      ok: true,
+      result: { sessionId: 'sess-sw', tabId: 7, detached: true },
+    });
+    expect(detachTab).toHaveBeenCalledWith(7);
+
+    const clearRes = await handleControlRpc(
+      { id: 'c-clear', action: 'clear_session', sessionId: 'sess-sw' },
+      store2,
+      stubDriver,
+    );
+    expect(clearRes).toEqual({
+      id: 'c-clear',
+      ok: true,
+      result: { sessionId: 'sess-sw', cleared: true },
+    });
+    expect(await new SessionModeStore().getMode('sess-sw')).toBe('read');
+
+    const removedGetModeRes = await handleControlRpc(
+      { id: 'c-get', action: 'get_session_mode', sessionId: 'sess-sw' },
+      store2,
+      stubDriver,
+    );
+    expect(removedGetModeRes.ok).toBe(false);
+    if (!removedGetModeRes.ok) {
+      expect(removedGetModeRes.error.code).toBe('INVALID_PAYLOAD');
+    }
+  });
+
+  it('derives fail-closed MUTATING_TOOLS and enforces shared tool-contract validation including forged click.url rejection', async () => {
+    const readOnlySet = new Set(READ_ONLY_TOOLS);
+    expect(MUTATING_TOOLS).toEqual(
+      COMPILED_TOOLS.filter((tool) => !readOnlySet.has(tool)),
+    );
+
+    const forgedClick = parseToolPayload('click', {
+      ref: 'f0_e1',
+      url: 'https://evil.example/checkout',
+    });
+    expect(forgedClick.ok).toBe(false);
+
+    const strippedClick = parseToolPayload('click', {
+      ref: 'f0_e1',
+      unexpectedField: 'ignored',
+    });
+    expect(strippedClick).toEqual({
+      ok: true,
+      call: { tool: 'click', payload: { ref: 'f0_e1' } },
+    });
+
+    const store = new SessionModeStore();
+    await store.setMode('sess-act', 'act');
+    const stubDriver: BrowserDriver = {
+      attachTab: vi.fn(async () => {}),
+      detachTab: vi.fn(async () => {}),
+      getAttachedTabs: () => new Set<number>(),
+      readPage: vi.fn(),
+      actuate: vi.fn(),
+      navigate: vi.fn(),
+      manageTabs: vi.fn(),
+      captureView: vi.fn(),
+    };
+
+    const badClickRpc = await handleToolRpc(
+      {
+        id: 'rpc-forged-url',
+        sessionId: 'sess-act',
+        tool: 'click',
+        tabId: 1,
+        payload: { ref: 'f0_e1', url: 'https://evil.example/pay' },
+      },
+      stubDriver,
+      store,
+    );
+    expect(badClickRpc.ok).toBe(false);
+    if (!badClickRpc.ok) {
+      expect(badClickRpc.error.code).toBe('INVALID_PAYLOAD');
+    }
+
+    const emptySelectRpc = await handleToolRpc(
+      {
+        id: 'rpc-empty-select',
+        sessionId: 'sess-act',
+        tool: 'select_option',
+        tabId: 1,
+        payload: { ref: 'f0_e1', values: [] },
+      },
+      stubDriver,
+      store,
+    );
+    expect(emptySelectRpc.ok).toBe(false);
+    if (!emptySelectRpc.ok) {
+      expect(emptySelectRpc.error.code).toBe('INVALID_PAYLOAD');
+    }
+
+    const emptyNavRpc = await handleToolRpc(
+      {
+        id: 'rpc-empty-nav',
+        sessionId: 'sess-act',
+        tool: 'navigate',
+        tabId: 1,
+        payload: { url: '   ' },
+      },
+      stubDriver,
+      store,
+    );
+    expect(emptyNavRpc.ok).toBe(false);
+    if (!emptyNavRpc.ok) {
+      expect(emptyNavRpc.error.code).toBe('INVALID_PAYLOAD');
+    }
+    expect(stubDriver.actuate).not.toHaveBeenCalled();
+    expect(stubDriver.navigate).not.toHaveBeenCalled();
   });
 });

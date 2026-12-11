@@ -139,7 +139,6 @@ function makeStubDriver(
 ): BrowserDriver & { attached: Set<number> } {
   const attached = new Set<number>();
   return {
-    name: 'stub-driver',
     attached,
     attachTab: vi.fn(async (tabId) => {
       attached.add(tabId);
@@ -173,7 +172,6 @@ function makeStubDriver(
         maskedRectCount: 0,
       }),
     ),
-    readDialogEvents: vi.fn(async () => []),
     ...overrides,
   };
 }
@@ -286,6 +284,26 @@ describe('WS-6 Compiled tool registry & orchestrator integration (INV-002, INV-0
     ).toMatchObject({
       ok: true,
       tool: 'click',
+    });
+    expect(
+      parseAndValidateToolCall(
+        'click',
+        '{"ref":"f0_e1","url":"https://evil.example/checkout"}',
+        'act',
+      ),
+    ).toMatchObject({
+      ok: false,
+      code: 'INVALID_ARGUMENTS',
+    });
+    expect(
+      parseAndValidateToolCall(
+        'select_option',
+        '{"ref":"f0_e1","values":[]}',
+        'act',
+      ),
+    ).toMatchObject({
+      ok: false,
+      code: 'INVALID_ARGUMENTS',
     });
   });
 

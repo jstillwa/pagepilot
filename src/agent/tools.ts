@@ -1,370 +1,243 @@
 import {
+  isCompiledToolName,
+  isToolAllowedInMode,
+  isValidTabId,
+  type ParsedToolCall,
+  parseToolPayload,
+} from '../driver/tool-contract';
+import {
   type AgentMode,
   COMPILED_TOOLS,
   type CompiledToolName,
   READ_ONLY_TOOLS,
 } from '../driver/types';
 import type { LlmToolDefinition } from '../llm/types';
+import { isPlainObject } from '../shared/guards';
 
-export interface CompiledToolDefinition extends LlmToolDefinition {
+export { isCompiledToolName, isToolAllowedInMode };
+
+interface CompiledToolDefinition extends LlmToolDefinition {
   readonly name: CompiledToolName;
 }
 
-const FRAME_REF_RE = /^f\d+_e\d+$/;
-const MAX_UPLOAD_FILES = 20;
+const DEFAULT_TAB_ID_PARAM = {
+  type: 'integer',
+  description: 'Attached tab ID. Defaults to the active tab.',
+} as const;
 
-const READ_ONLY_SET: ReadonlySet<string> = new Set(READ_ONLY_TOOLS);
-const COMPILED_SET: ReadonlySet<string> = new Set(COMPILED_TOOLS);
+const prop = (type: string, description: string, extra?: object) => ({
+  type,
+  description,
+  ...extra,
+});
+
+function defineTool(
+  name: CompiledToolName,
+  description: string,
+  properties: Record<string, unknown>,
+  required?: string[],
+): CompiledToolDefinition {
+  return {
+    name,
+    description,
+    parameters: {
+      type: 'object',
+      properties,
+      ...(required ? { required } : {}),
+    },
+  };
+}
 
 const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
-  {
-    name: 'read_page',
-    description:
-      'Extract a structured ARIA/DOM snapshot of interactive elements, forms, scroll containers, and dialogs from the active attached tab.',
-    parameters: {
-      type: 'object',
-      properties: {
-        tabId: {
-          type: 'integer',
-          description: 'Attached tab ID to read. Defaults to the active tab.',
-        },
-        maxElements: {
-          type: 'integer',
-          description: 'Maximum interactive elements per frame (default 500).',
-        },
-        includeHidden: {
-          type: 'boolean',
-          description: 'Whether to include hidden elements (default false).',
-        },
-      },
+  defineTool(
+    'read_page',
+    'Extract a structured ARIA/DOM snapshot of interactive elements, forms, scroll containers, and dialogs from the active attached tab.',
+    {
+      tabId: prop(
+        'integer',
+        'Attached tab ID to read. Defaults to the active tab.',
+      ),
+      maxElements: prop(
+        'integer',
+        'Maximum interactive elements per frame (default 500).',
+      ),
+      includeHidden: prop(
+        'boolean',
+        'Whether to include hidden elements (default false).',
+      ),
     },
-  },
-  {
-    name: 'scroll',
-    description:
-      'Scroll the page or a specific scrollable container element in the active attached tab.',
-    parameters: {
-      type: 'object',
-      properties: {
-        tabId: {
-          type: 'integer',
-          description: 'Attached tab ID. Defaults to the active tab.',
-        },
-        ref: {
-          type: 'string',
-          description:
-            'Optional frame-scoped element ref (e.g. "f0_e5") of a scroll container.',
-        },
-        direction: {
-          type: 'string',
-          enum: ['up', 'down', 'left', 'right'],
-          description: 'Scroll direction.',
-        },
-        amount: {
-          type: 'number',
-          description: 'Pixels to scroll in the specified direction.',
-        },
-        deltaX: {
-          type: 'number',
-          description: 'Horizontal pixel delta.',
-        },
-        deltaY: {
-          type: 'number',
-          description: 'Vertical pixel delta.',
-        },
-      },
+  ),
+  defineTool(
+    'scroll',
+    'Scroll the page or a specific scrollable container element in the active attached tab.',
+    {
+      tabId: DEFAULT_TAB_ID_PARAM,
+      ref: prop(
+        'string',
+        'Optional frame-scoped element ref (e.g. "f0_e5") of a scroll container.',
+      ),
+      direction: prop('string', 'Scroll direction.', {
+        enum: ['up', 'down', 'left', 'right'],
+      }),
+      amount: prop('number', 'Pixels to scroll in the specified direction.'),
+      deltaX: prop('number', 'Horizontal pixel delta.'),
+      deltaY: prop('number', 'Vertical pixel delta.'),
     },
-  },
-  {
-    name: 'capture_view',
-    description:
-      'Capture a redaction-masked viewport screenshot of the active attached tab for visual inspection.',
-    parameters: {
-      type: 'object',
-      properties: {
-        tabId: {
-          type: 'integer',
-          description: 'Attached tab ID. Defaults to the active tab.',
-        },
-        maxDimension: {
-          type: 'integer',
-          description: 'Max long-edge pixels (default 1280).',
-        },
-        format: {
-          type: 'string',
-          enum: ['png', 'jpeg'],
-          description: 'Image format (default "png").',
-        },
-        quality: {
-          type: 'number',
-          description: 'JPEG quality (0-1).',
-        },
-      },
+  ),
+  defineTool(
+    'capture_view',
+    'Capture a redaction-masked viewport screenshot of the active attached tab for visual inspection.',
+    {
+      tabId: DEFAULT_TAB_ID_PARAM,
+      maxDimension: prop('integer', 'Max long-edge pixels (default 1280).'),
+      format: prop('string', 'Image format (default "png").', {
+        enum: ['png', 'jpeg'],
+      }),
+      quality: prop('number', 'JPEG quality (0-1).'),
     },
-  },
-  {
-    name: 'ask_user',
-    description:
-      'Pause and ask the user for clarification, confirmation, or manual takeover when blocked or uncertain.',
-    parameters: {
-      type: 'object',
-      properties: {
-        prompt: {
-          type: 'string',
-          description: 'Clear question or instruction for the user.',
-        },
-        reason: {
-          type: 'string',
-          description: 'Brief context explaining why user input is needed.',
-        },
-      },
-      required: ['prompt'],
+  ),
+  defineTool(
+    'ask_user',
+    'Pause and ask the user for clarification, confirmation, or manual takeover when blocked or uncertain.',
+    {
+      prompt: prop('string', 'Clear question or instruction for the user.'),
+      reason: prop(
+        'string',
+        'Brief context explaining why user input is needed.',
+      ),
     },
-  },
-  {
-    name: 'click',
-    description:
-      'Click an interactive element identified by its frame-scoped ref (e.g. "f0_e12"). Requires Act mode.',
-    parameters: {
-      type: 'object',
-      properties: {
-        ref: {
-          type: 'string',
-          description: 'Frame-scoped element ref (e.g. "f0_e12").',
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Attached tab ID. Defaults to the active tab.',
-        },
-        button: {
-          type: 'string',
-          enum: ['left', 'right', 'middle'],
-          description: 'Mouse button (default "left").',
-        },
-        clickCount: {
-          type: 'integer',
-          enum: [1, 2],
-          description: '1 for single click, 2 for double click.',
-        },
-      },
-      required: ['ref'],
+    ['prompt'],
+  ),
+  defineTool(
+    'click',
+    'Click an interactive element identified by its frame-scoped ref (e.g. "f0_e12"). Requires Act mode.',
+    {
+      ref: prop('string', 'Frame-scoped element ref (e.g. "f0_e12").'),
+      tabId: DEFAULT_TAB_ID_PARAM,
+      button: prop('string', 'Mouse button (default "left").', {
+        enum: ['left', 'right', 'middle'],
+      }),
+      clickCount: prop('integer', '1 for single click, 2 for double click.', {
+        enum: [1, 2],
+      }),
     },
-  },
-  {
-    name: 'type_text',
-    description:
-      'Type text into an input, textarea, or contenteditable element identified by its ref. Requires Act mode.',
-    parameters: {
-      type: 'object',
-      properties: {
-        ref: {
-          type: 'string',
-          description: 'Frame-scoped element ref (e.g. "f0_e4").',
-        },
-        text: {
-          type: 'string',
-          description: 'Text to type into the target element.',
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Attached tab ID. Defaults to the active tab.',
-        },
-        clear: {
-          type: 'boolean',
-          description: 'Clear existing value before typing (default true).',
-        },
-        pressEnter: {
-          type: 'boolean',
-          description: 'Press Enter after typing (default false).',
-        },
-      },
-      required: ['ref', 'text'],
+    ['ref'],
+  ),
+  defineTool(
+    'type_text',
+    'Type text into an input, textarea, or contenteditable element identified by its ref. Requires Act mode.',
+    {
+      ref: prop('string', 'Frame-scoped element ref (e.g. "f0_e4").'),
+      text: prop('string', 'Text to type into the target element.'),
+      tabId: DEFAULT_TAB_ID_PARAM,
+      clear: prop(
+        'boolean',
+        'Clear existing value before typing (default true).',
+      ),
+      pressEnter: prop('boolean', 'Press Enter after typing (default false).'),
     },
-  },
-  {
-    name: 'select_option',
-    description:
-      'Select one or more options in a <select> element by value or visible label. Requires Act mode.',
-    parameters: {
-      type: 'object',
-      properties: {
-        ref: {
-          type: 'string',
-          description: 'Frame-scoped element ref of the <select> element.',
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Attached tab ID. Defaults to the active tab.',
-        },
-        value: {
-          type: 'string',
-          description: 'Option value attribute to select.',
-        },
-        label: {
-          type: 'string',
-          description: 'Visible option label/text to select.',
-        },
-        values: {
-          type: 'array',
+    ['ref', 'text'],
+  ),
+  defineTool(
+    'select_option',
+    'Select one or more options in a <select> element by value or visible label. Requires Act mode.',
+    {
+      ref: prop('string', 'Frame-scoped element ref of the <select> element.'),
+      tabId: DEFAULT_TAB_ID_PARAM,
+      value: prop('string', 'Option value attribute to select.'),
+      label: prop('string', 'Visible option label/text to select.'),
+      values: prop(
+        'array',
+        'Multiple option values for multi-select elements.',
+        {
           items: { type: 'string' },
-          description: 'Multiple option values for multi-select elements.',
         },
-      },
-      required: ['ref'],
+      ),
     },
-  },
-  {
-    name: 'press_key',
-    description:
-      'Dispatch a keyboard key press on the focused element or a specified ref. Requires Act mode.',
-    parameters: {
-      type: 'object',
-      properties: {
-        key: {
-          type: 'string',
-          description: 'Key name (e.g. "Enter", "Escape", "Tab", "ArrowDown").',
+    ['ref'],
+  ),
+  defineTool(
+    'press_key',
+    'Dispatch a keyboard key press on the focused element or a specified ref. Requires Act mode.',
+    {
+      key: prop(
+        'string',
+        'Key name (e.g. "Enter", "Escape", "Tab", "ArrowDown").',
+      ),
+      tabId: DEFAULT_TAB_ID_PARAM,
+      ref: prop('string', 'Optional frame-scoped element ref to focus first.'),
+      code: prop('string', 'Optional KeyboardEvent.code value.'),
+      modifiers: prop('object', 'Optional modifier keys.', {
+        properties: {
+          ctrl: { type: 'boolean' },
+          alt: { type: 'boolean' },
+          shift: { type: 'boolean' },
+          meta: { type: 'boolean' },
         },
-        tabId: {
-          type: 'integer',
-          description: 'Attached tab ID. Defaults to the active tab.',
-        },
-        ref: {
-          type: 'string',
-          description: 'Optional frame-scoped element ref to focus first.',
-        },
-        code: {
-          type: 'string',
-          description: 'Optional KeyboardEvent.code value.',
-        },
-        modifiers: {
+      }),
+    },
+    ['key'],
+  ),
+  defineTool(
+    'upload_file',
+    'Attach user-provided file payloads to an <input type="file"> element. Requires Act mode and explicit user confirmation.',
+    {
+      ref: prop(
+        'string',
+        'Frame-scoped element ref of the <input type="file">.',
+      ),
+      tabId: DEFAULT_TAB_ID_PARAM,
+      files: prop('array', 'User-provided files to attach.', {
+        items: {
           type: 'object',
           properties: {
-            ctrl: { type: 'boolean' },
-            alt: { type: 'boolean' },
-            shift: { type: 'boolean' },
-            meta: { type: 'boolean' },
+            name: { type: 'string' },
+            mimeType: { type: 'string' },
+            bytesBase64: { type: 'string' },
+            chunksBase64: { type: 'array', items: { type: 'string' } },
           },
-          description: 'Optional modifier keys.',
+          required: ['name', 'mimeType'],
         },
-      },
-      required: ['key'],
+      }),
     },
-  },
-  {
-    name: 'upload_file',
-    description:
-      'Attach user-provided file payloads to an <input type="file"> element. Requires Act mode and explicit user confirmation.',
-    parameters: {
-      type: 'object',
-      properties: {
-        ref: {
-          type: 'string',
-          description: 'Frame-scoped element ref of the <input type="file">.',
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Attached tab ID. Defaults to the active tab.',
-        },
-        files: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              name: { type: 'string' },
-              mimeType: { type: 'string' },
-              bytesBase64: { type: 'string' },
-              chunksBase64: {
-                type: 'array',
-                items: { type: 'string' },
-              },
-            },
-            required: ['name', 'mimeType'],
-          },
-          description: 'User-provided files to attach.',
-        },
-      },
-      required: ['ref', 'files'],
+    ['ref', 'files'],
+  ),
+  defineTool(
+    'navigate',
+    'Navigate an attached tab to an http(s) URL allowed by domain policy. Requires Act mode.',
+    {
+      url: prop('string', 'Destination http:// or https:// URL.'),
+      tabId: DEFAULT_TAB_ID_PARAM,
+      waitUntil: prop(
+        'string',
+        'Load completion event to wait for (default "complete").',
+        { enum: ['complete', 'domcontentloaded'] },
+      ),
     },
-  },
-  {
-    name: 'navigate',
-    description:
-      'Navigate an attached tab to an http(s) URL allowed by domain policy. Requires Act mode.',
-    parameters: {
-      type: 'object',
-      properties: {
-        url: {
-          type: 'string',
-          description: 'Destination http:// or https:// URL.',
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Attached tab ID. Defaults to the active tab.',
-        },
-        waitUntil: {
-          type: 'string',
-          enum: ['complete', 'domcontentloaded'],
-          description:
-            'Load completion event to wait for (default "complete").',
-        },
-      },
-      required: ['url'],
+    ['url'],
+  ),
+  defineTool(
+    'manage_tabs',
+    'Create, activate, close, or list explicitly attached agent session tabs. Requires Act mode.',
+    {
+      action: prop('string', 'Tab operation to execute.', {
+        enum: ['create', 'activate', 'close', 'list'],
+      }),
+      tabId: prop('integer', 'Attached tab ID for activate or close actions.'),
+      url: prop('string', 'Initial URL for create action.'),
+      active: prop('boolean', 'Whether a newly created tab becomes active.'),
     },
-  },
-  {
-    name: 'manage_tabs',
-    description:
-      'Create, activate, close, or list explicitly attached agent session tabs. Requires Act mode.',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['create', 'activate', 'close', 'list'],
-          description: 'Tab operation to execute.',
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Attached tab ID for activate or close actions.',
-        },
-        url: {
-          type: 'string',
-          description: 'Initial URL for create action.',
-        },
-        active: {
-          type: 'boolean',
-          description: 'Whether a newly created tab becomes active.',
-        },
-      },
-      required: ['action'],
-    },
-  },
+    ['action'],
+  ),
 ];
 
-export const COMPILED_TOOL_REGISTRY: Readonly<
+const COMPILED_TOOL_REGISTRY: Readonly<
   Record<CompiledToolName, CompiledToolDefinition>
 > = Object.freeze(
   Object.fromEntries(
     TOOL_DEFINITIONS.map((def) => [def.name, Object.freeze(def)]),
   ) as Record<CompiledToolName, CompiledToolDefinition>,
 );
-
-export function isCompiledToolName(name: string): name is CompiledToolName {
-  return COMPILED_SET.has(name);
-}
-
-export function isToolAllowedInMode(
-  name: string,
-  mode: AgentMode,
-): name is CompiledToolName {
-  if (!isCompiledToolName(name)) {
-    return false;
-  }
-  if (mode === 'read') {
-    return READ_ONLY_SET.has(name);
-  }
-  return true;
-}
 
 /**
  * Returns LLM tool definitions filtered strictly by agent mode (INV-002, INV-003).
@@ -387,6 +260,7 @@ export type ParsedToolValidation =
       readonly ok: true;
       readonly tool: CompiledToolName;
       readonly args: Record<string, unknown>;
+      readonly call: ParsedToolCall;
       readonly tabId?: number;
     }
   | {
@@ -398,12 +272,8 @@ export type ParsedToolValidation =
       readonly message: string;
     };
 
-function isValidTabId(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
-}
-
-function isValidRef(value: unknown): value is string {
-  return typeof value === 'string' && FRAME_REF_RE.test(value);
+function invalidArgs(message: string): ParsedToolValidation {
+  return { ok: false, code: 'INVALID_ARGUMENTS', message };
 }
 
 export function parseAndValidateToolCall(
@@ -437,225 +307,38 @@ export function parseAndValidateToolCall(
       try {
         decoded = JSON.parse(trimmed);
       } catch {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: `Tool "${toolName}" arguments must be valid JSON.`,
-        };
+        return invalidArgs(`Tool "${toolName}" arguments must be valid JSON.`);
       }
-      if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: `Tool "${toolName}" arguments must be a JSON object.`,
-        };
+      if (!isPlainObject(decoded)) {
+        return invalidArgs(
+          `Tool "${toolName}" arguments must be a JSON object.`,
+        );
       }
-      parsedArgs = decoded as Record<string, unknown>;
+      parsedArgs = decoded;
     }
-  } else if (
-    rawArgs &&
-    typeof rawArgs === 'object' &&
-    !Array.isArray(rawArgs)
-  ) {
+  } else if (isPlainObject(rawArgs)) {
     parsedArgs = rawArgs;
   } else {
-    return {
-      ok: false,
-      code: 'INVALID_ARGUMENTS',
-      message: `Tool "${toolName}" arguments must be a JSON object.`,
-    };
+    return invalidArgs(`Tool "${toolName}" arguments must be a JSON object.`);
   }
 
   if (parsedArgs.tabId !== undefined && !isValidTabId(parsedArgs.tabId)) {
-    return {
-      ok: false,
-      code: 'INVALID_ARGUMENTS',
-      message: `Tool "${toolName}" tabId must be a non-negative integer.`,
-    };
+    return invalidArgs(
+      `Tool "${toolName}" tabId must be a non-negative integer.`,
+    );
   }
 
   const tabId = isValidTabId(parsedArgs.tabId) ? parsedArgs.tabId : undefined;
-
-  switch (toolName) {
-    case 'read_page':
-    case 'capture_view':
-      return { ok: true, tool: toolName, args: parsedArgs, tabId };
-
-    case 'scroll': {
-      if (parsedArgs.ref !== undefined && !isValidRef(parsedArgs.ref)) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: 'scroll.ref must match format "f{frameId}_e{n}".',
-        };
-      }
-      return { ok: true, tool: toolName, args: parsedArgs, tabId };
-    }
-
-    case 'ask_user': {
-      if (
-        typeof parsedArgs.prompt !== 'string' ||
-        parsedArgs.prompt.trim().length === 0
-      ) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: 'ask_user requires a non-empty prompt string.',
-        };
-      }
-      return { ok: true, tool: toolName, args: parsedArgs, tabId };
-    }
-
-    case 'click': {
-      if (!isValidRef(parsedArgs.ref)) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: 'click requires a valid frame-scoped ref (f{frameId}_e{n}).',
-        };
-      }
-      return { ok: true, tool: toolName, args: parsedArgs, tabId };
-    }
-
-    case 'type_text': {
-      if (!isValidRef(parsedArgs.ref) || typeof parsedArgs.text !== 'string') {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: 'type_text requires a valid ref and text string.',
-        };
-      }
-      return { ok: true, tool: toolName, args: parsedArgs, tabId };
-    }
-
-    case 'select_option': {
-      if (!isValidRef(parsedArgs.ref)) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: 'select_option requires a valid frame-scoped ref.',
-        };
-      }
-      const hasValue = typeof parsedArgs.value === 'string';
-      const hasLabel = typeof parsedArgs.label === 'string';
-      const hasValues =
-        Array.isArray(parsedArgs.values) &&
-        parsedArgs.values.length > 0 &&
-        parsedArgs.values.every((v) => typeof v === 'string');
-      if (!hasValue && !hasLabel && !hasValues) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: 'select_option requires value, label, or values[].',
-        };
-      }
-      return { ok: true, tool: toolName, args: parsedArgs, tabId };
-    }
-
-    case 'press_key': {
-      if (typeof parsedArgs.key !== 'string' || parsedArgs.key.length === 0) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: 'press_key requires a non-empty key string.',
-        };
-      }
-      if (parsedArgs.ref !== undefined && !isValidRef(parsedArgs.ref)) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: 'press_key.ref must match format "f{frameId}_e{n}".',
-        };
-      }
-      return { ok: true, tool: toolName, args: parsedArgs, tabId };
-    }
-
-    case 'upload_file': {
-      if (!isValidRef(parsedArgs.ref)) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: 'upload_file requires a valid frame-scoped ref.',
-        };
-      }
-      if (
-        !Array.isArray(parsedArgs.files) ||
-        parsedArgs.files.length === 0 ||
-        parsedArgs.files.length > MAX_UPLOAD_FILES
-      ) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: `upload_file requires 1-${MAX_UPLOAD_FILES} file objects.`,
-        };
-      }
-      for (const file of parsedArgs.files) {
-        if (!file || typeof file !== 'object') {
-          return {
-            ok: false,
-            code: 'INVALID_ARGUMENTS',
-            message: 'upload_file entries must be objects.',
-          };
-        }
-        const f = file as Record<string, unknown>;
-        if (typeof f.name !== 'string' || f.name.length === 0) {
-          return {
-            ok: false,
-            code: 'INVALID_ARGUMENTS',
-            message: 'upload_file entries require a non-empty name.',
-          };
-        }
-        if (typeof f.mimeType !== 'string') {
-          return {
-            ok: false,
-            code: 'INVALID_ARGUMENTS',
-            message: 'upload_file entries require a mimeType string.',
-          };
-        }
-      }
-      return { ok: true, tool: toolName, args: parsedArgs, tabId };
-    }
-
-    case 'navigate': {
-      if (
-        typeof parsedArgs.url !== 'string' ||
-        parsedArgs.url.trim().length === 0
-      ) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: 'navigate requires a non-empty url string.',
-        };
-      }
-      return { ok: true, tool: toolName, args: parsedArgs, tabId };
-    }
-
-    case 'manage_tabs': {
-      const action = parsedArgs.action;
-      if (
-        action !== 'create' &&
-        action !== 'activate' &&
-        action !== 'close' &&
-        action !== 'list'
-      ) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message:
-            'manage_tabs requires action "create" | "activate" | "close" | "list".',
-        };
-      }
-      if (
-        (action === 'activate' || action === 'close') &&
-        tabId === undefined
-      ) {
-        return {
-          ok: false,
-          code: 'INVALID_ARGUMENTS',
-          message: `manage_tabs "${action}" requires a valid tabId.`,
-        };
-      }
-      return { ok: true, tool: toolName, args: parsedArgs, tabId };
-    }
+  const parsed = parseToolPayload(toolName, parsedArgs);
+  if (!parsed.ok) {
+    return invalidArgs(parsed.message);
   }
+
+  return {
+    ok: true,
+    tool: parsed.call.tool,
+    args: parsed.call.payload as Record<string, unknown>,
+    call: parsed.call,
+    tabId,
+  };
 }
