@@ -538,6 +538,115 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
     );
   });
 
+  it('serializes concurrent VaultStore instances so delayed convenience writes never reintroduce VAULT_CONVENIENCE_KEY after setMode', async () => {
+    vi.spyOn(fakeBrowser.storage.local, 'setAccessLevel').mockResolvedValue(
+      undefined,
+    );
+    const originalSet = fakeBrowser.storage.local.set.bind(
+      fakeBrowser.storage.local,
+    );
+
+    const sharedLocal = {
+      get: fakeBrowser.storage.local.get.bind(fakeBrowser.storage.local),
+      set: async (items: Record<string, unknown>) => {
+        if (
+          Object.hasOwn(items, VAULT_CONVENIENCE_KEY) &&
+          items[VAULT_CONVENIENCE_KEY] !== null
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        return originalSet(items);
+      },
+      remove: fakeBrowser.storage.local.remove.bind(fakeBrowser.storage.local),
+      setAccessLevel: fakeBrowser.storage.local.setAccessLevel.bind(
+        fakeBrowser.storage.local,
+      ),
+    };
+
+    const storeA = new VaultStore({
+      localStorage: sharedLocal,
+      sessionStorage: fakeBrowser.storage.session,
+    });
+    const storeB = new VaultStore({
+      localStorage: sharedLocal,
+      sessionStorage: fakeBrowser.storage.session,
+    });
+
+    // 1. Delayed convenience write racing setMode('session')
+    await storeA.setMode('convenience', { explicitOptIn: true });
+    const writeToSession = storeA.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'sk-race-session',
+    });
+    await Promise.resolve();
+    const switchToSession = storeB.setMode('session', {
+      preserveCredentials: true,
+    });
+    await Promise.all([writeToSession, switchToSession]);
+
+    expect((await storeB.getStatus()).mode).toBe('session');
+    let localDump = await fakeBrowser.storage.local.get(null);
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeUndefined();
+    expect((await storeB.getCredential('openai-responses'))?.apiKey).toBe(
+      'sk-race-session',
+    );
+
+    // 2. Delayed convenience write racing setMode('vault')
+    await storeA.setMode('convenience', {
+      explicitOptIn: true,
+      preserveCredentials: true,
+    });
+    const writeToVault = storeA.setCredential({
+      providerId: 'anthropic',
+      apiKey: 'sk-race-vault',
+    });
+    await Promise.resolve();
+    const switchToVault = storeB.setMode('vault', {
+      passphrase: 'race-vault-pass',
+      preserveCredentials: true,
+    });
+    await Promise.all([writeToVault, switchToVault]);
+
+    expect((await storeB.getStatus()).mode).toBe('vault');
+    localDump = await fakeBrowser.storage.local.get(null);
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeUndefined();
+    expect(localDump[VAULT_CIPHERTEXT_KEY]).toBeDefined();
+
+    await storeB.lock();
+    await storeB.unlock('race-vault-pass');
+    expect((await storeB.getCredential('anthropic'))?.apiKey).toBe(
+      'sk-race-vault',
+    );
+
+    // 3. setMode('vault') starting first while convenience setCredential queues behind it
+    await storeA.setMode('convenience', {
+      explicitOptIn: true,
+      preserveCredentials: true,
+    });
+    const firstSwitch = storeB.setMode('vault', {
+      passphrase: 'race-vault-pass-2',
+      preserveCredentials: true,
+    });
+    await Promise.resolve();
+    const queuedWrite = storeA.setCredential({
+      providerId: 'gemini',
+      apiKey: 'AIza-queued-blocked',
+    });
+
+    const [switchResult, writeResult] = await Promise.allSettled([
+      firstSwitch,
+      queuedWrite,
+    ]);
+    expect(switchResult.status).toBe('fulfilled');
+    expect(writeResult.status).toBe('rejected');
+    if (writeResult.status === 'rejected') {
+      expect(writeResult.reason).toBeInstanceOf(VaultReauthRequiredError);
+    }
+    localDump = await fakeBrowser.storage.local.get(null);
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeUndefined();
+    expect(JSON.stringify(localDump)).not.toContain('AIza-queued-blocked');
+  });
+
   it('guards against prototype-pollution providerIds', async () => {
     const store = new VaultStore();
     await store.setMode('session');

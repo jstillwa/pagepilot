@@ -16,6 +16,9 @@ export type VaultMode = 'vault' | 'session' | 'convenience';
 
 export const DEFAULT_AUTOLOCK_MINUTES = 30;
 export const VAULT_AUTOLOCK_ALARM = 'byok-vault-autolock';
+export const VAULT_WRITE_LOCK_NAME = 'byok_vault_write_lock';
+
+const storageWriteTails = new WeakMap<object, Promise<void>>();
 
 export const VAULT_META_KEY = 'byok_vault_meta';
 export const VAULT_CIPHERTEXT_KEY = 'byok_vault_ciphertext';
@@ -279,14 +282,39 @@ export class VaultStore {
   private readonly local: StorageAreaLike;
   private readonly session: StorageAreaLike;
   private readonly alarms: AlarmsLike;
+  private readonly usesDefaultBrowserStorage: boolean;
 
   private activeKeyContext: ActiveKeyContext | null = null;
   private alarmListener: ((alarm: Browser.alarms.Alarm) => void) | null = null;
 
   constructor(deps: VaultStoreDependencies = {}) {
+    this.usesDefaultBrowserStorage =
+      deps.localStorage === undefined && deps.sessionStorage === undefined;
     this.local = deps.localStorage ?? browser.storage.local;
     this.session = deps.sessionStorage ?? browser.storage.session;
     this.alarms = deps.alarms ?? browser.alarms;
+  }
+
+  private async withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = storageWriteTails.get(this.local) ?? Promise.resolve();
+    let releaseTail!: () => void;
+    const currentTail = new Promise<void>((resolve) => {
+      releaseTail = resolve;
+    });
+    storageWriteTails.set(this.local, currentTail);
+
+    await previous;
+    try {
+      const lockManager = this.usesDefaultBrowserStorage
+        ? globalThis.navigator?.locks
+        : undefined;
+      if (lockManager && typeof lockManager.request === 'function') {
+        return await lockManager.request(VAULT_WRITE_LOCK_NAME, fn);
+      }
+      return await fn();
+    } finally {
+      releaseTail();
+    }
   }
 
   private async readMetadata(): Promise<VaultMetadata> {
@@ -418,6 +446,15 @@ export class VaultStore {
     passphrase: string,
     initialData: VaultData = createEmptyVaultData(),
   ): Promise<void> {
+    return this.withWriteLock(() =>
+      this.initializeVaultInternal(passphrase, initialData),
+    );
+  }
+
+  private async initializeVaultInternal(
+    passphrase: string,
+    initialData: VaultData = createEmptyVaultData(),
+  ): Promise<void> {
     if (typeof passphrase !== 'string' || passphrase.length === 0) {
       throw new Error('Passphrase must not be empty.');
     }
@@ -456,6 +493,10 @@ export class VaultStore {
   }
 
   async unlock(passphrase: string): Promise<VaultData> {
+    return this.withWriteLock(() => this.unlockInternal(passphrase));
+  }
+
+  private async unlockInternal(passphrase: string): Promise<VaultData> {
     const meta = await this.readMetadata();
     if (meta.mode === 'convenience') {
       return (await this.readConvenienceData()) ?? createEmptyVaultData();
@@ -500,9 +541,11 @@ export class VaultStore {
   }
 
   async lock(): Promise<void> {
-    this.activeKeyContext = null;
-    await this.clearSessionData();
-    await this.alarms.clear(VAULT_AUTOLOCK_ALARM);
+    return this.withWriteLock(async () => {
+      this.activeKeyContext = null;
+      await this.clearSessionData();
+      await this.alarms.clear(VAULT_AUTOLOCK_ALARM);
+    });
   }
 
   async touchAutoLock(): Promise<void> {
@@ -517,135 +560,147 @@ export class VaultStore {
   }
 
   async setAutoLockMinutes(minutes: number): Promise<void> {
-    if (!Number.isFinite(minutes) || minutes < 0) {
-      throw new Error(
-        'Auto-lock minutes must be a non-negative finite number.',
-      );
-    }
-    const meta = await this.readMetadata();
-    await this.writeMetadata({
-      mode: meta.mode,
-      autoLockMinutes: minutes,
-      updatedAt: Date.now(),
-      ...(meta.allowUnrestrictedLocalStorage
-        ? { allowUnrestrictedLocalStorage: true }
-        : {}),
+    return this.withWriteLock(async () => {
+      if (!Number.isFinite(minutes) || minutes < 0) {
+        throw new Error(
+          'Auto-lock minutes must be a non-negative finite number.',
+        );
+      }
+      const meta = await this.readMetadata();
+      await this.writeMetadata({
+        mode: meta.mode,
+        autoLockMinutes: minutes,
+        updatedAt: Date.now(),
+        ...(meta.allowUnrestrictedLocalStorage
+          ? { allowUnrestrictedLocalStorage: true }
+          : {}),
+      });
+      const sessionData = await this.readSessionData();
+      if (sessionData !== null && meta.mode !== 'convenience') {
+        await this.scheduleAutoLock(minutes);
+      }
     });
-    const sessionData = await this.readSessionData();
-    if (sessionData !== null && meta.mode !== 'convenience') {
-      await this.scheduleAutoLock(minutes);
-    }
   }
 
   async setMode(mode: VaultMode, options: SetModeOptions = {}): Promise<void> {
-    if (mode === 'convenience' && options.explicitOptIn !== true) {
-      throw new VaultOptInRequiredError();
-    }
-    if (mode === 'vault' && !options.passphrase) {
-      throw new Error(
-        'Switching to passphrase-locked vault mode requires a passphrase.',
-      );
-    }
+    return this.withWriteLock(async () => {
+      if (mode === 'convenience' && options.explicitOptIn !== true) {
+        throw new VaultOptInRequiredError();
+      }
+      if (mode === 'vault' && !options.passphrase) {
+        throw new Error(
+          'Switching to passphrase-locked vault mode requires a passphrase.',
+        );
+      }
 
-    const meta = await this.readMetadata();
-    const preserve = options.preserveCredentials ?? false;
+      const meta = await this.readMetadata();
+      const preserve = options.preserveCredentials ?? false;
 
-    let currentData = createEmptyVaultData();
-    if (preserve) {
-      if (meta.mode === 'convenience') {
-        currentData =
-          (await this.readConvenienceData()) ?? createEmptyVaultData();
-      } else {
-        const sessionData = await this.readSessionData();
-        if (sessionData) {
-          currentData = sessionData;
-        } else if (meta.mode === 'vault') {
-          const ciphertext = await this.readCiphertext();
-          if (ciphertext) {
-            if (!options.passphrase) {
-              throw new VaultLockedError();
+      let currentData = createEmptyVaultData();
+      if (preserve) {
+        if (meta.mode === 'convenience') {
+          currentData =
+            (await this.readConvenienceData()) ?? createEmptyVaultData();
+        } else {
+          const sessionData = await this.readSessionData();
+          if (sessionData) {
+            currentData = sessionData;
+          } else if (meta.mode === 'vault') {
+            const ciphertext = await this.readCiphertext();
+            if (ciphertext) {
+              if (!options.passphrase) {
+                throw new VaultLockedError();
+              }
+              currentData = await this.unlockInternal(options.passphrase);
             }
-            currentData = await this.unlock(options.passphrase);
           }
         }
       }
-    }
 
-    if (mode === 'convenience') {
-      await ensureLocalConvenienceAccessLevel(
-        this.local,
-        options.allowUnrestrictedLocalStorage,
+      if (mode === 'convenience') {
+        await ensureLocalConvenienceAccessLevel(
+          this.local,
+          options.allowUnrestrictedLocalStorage,
+        );
+        await this.local.set({
+          [VAULT_CONVENIENCE_KEY]: cloneVaultData(currentData),
+          [VAULT_CIPHERTEXT_KEY]: null,
+          [VAULT_META_KEY]: {
+            mode: 'convenience',
+            autoLockMinutes: meta.autoLockMinutes,
+            updatedAt: Date.now(),
+            ...(options.allowUnrestrictedLocalStorage === true
+              ? { allowUnrestrictedLocalStorage: true }
+              : {}),
+          } satisfies VaultMetadata,
+        });
+        this.activeKeyContext = null;
+        try {
+          await this.local.remove(VAULT_CIPHERTEXT_KEY);
+        } catch {
+          // VAULT_CIPHERTEXT_KEY was already wiped to null atomically above.
+        }
+        await this.clearSessionData();
+        await this.alarms.clear(VAULT_AUTOLOCK_ALARM);
+        return;
+      }
+
+      if (mode === 'session') {
+        await this.writeSessionData(currentData);
+        await this.local.set({
+          [VAULT_CIPHERTEXT_KEY]: null,
+          [VAULT_CONVENIENCE_KEY]: null,
+          [VAULT_META_KEY]: {
+            mode: 'session',
+            autoLockMinutes: meta.autoLockMinutes,
+            updatedAt: Date.now(),
+          } satisfies VaultMetadata,
+        });
+        this.activeKeyContext = null;
+        try {
+          await this.local.remove([
+            VAULT_CIPHERTEXT_KEY,
+            VAULT_CONVENIENCE_KEY,
+          ]);
+        } catch {
+          // Retired keys were already wiped to null atomically above.
+        }
+        await this.scheduleAutoLock(meta.autoLockMinutes);
+        return;
+      }
+
+      await this.initializeVaultInternal(
+        options.passphrase as string,
+        currentData,
       );
-      await this.local.set({
-        [VAULT_CONVENIENCE_KEY]: cloneVaultData(currentData),
-        [VAULT_CIPHERTEXT_KEY]: null,
-        [VAULT_META_KEY]: {
-          mode: 'convenience',
-          autoLockMinutes: meta.autoLockMinutes,
-          updatedAt: Date.now(),
-          ...(options.allowUnrestrictedLocalStorage === true
-            ? { allowUnrestrictedLocalStorage: true }
-            : {}),
-        } satisfies VaultMetadata,
-      });
-      this.activeKeyContext = null;
-      try {
-        await this.local.remove(VAULT_CIPHERTEXT_KEY);
-      } catch {
-        // VAULT_CIPHERTEXT_KEY was already wiped to null atomically above.
-      }
-      await this.clearSessionData();
-      await this.alarms.clear(VAULT_AUTOLOCK_ALARM);
-      return;
-    }
-
-    if (mode === 'session') {
-      await this.writeSessionData(currentData);
-      await this.local.set({
-        [VAULT_CIPHERTEXT_KEY]: null,
-        [VAULT_CONVENIENCE_KEY]: null,
-        [VAULT_META_KEY]: {
-          mode: 'session',
-          autoLockMinutes: meta.autoLockMinutes,
-          updatedAt: Date.now(),
-        } satisfies VaultMetadata,
-      });
-      this.activeKeyContext = null;
-      try {
-        await this.local.remove([VAULT_CIPHERTEXT_KEY, VAULT_CONVENIENCE_KEY]);
-      } catch {
-        // Retired keys were already wiped to null atomically above.
-      }
-      await this.scheduleAutoLock(meta.autoLockMinutes);
-      return;
-    }
-
-    await this.initializeVault(options.passphrase as string, currentData);
+    });
   }
 
   async changePassphrase(
     currentPassphrase: string,
     newPassphrase: string,
   ): Promise<void> {
-    if (typeof newPassphrase !== 'string' || newPassphrase.length === 0) {
-      throw new Error('New passphrase must not be empty.');
-    }
-    const meta = await this.readMetadata();
-    if (meta.mode !== 'vault') {
-      throw new Error('Passphrase changes are only supported in vault mode.');
-    }
-    const ciphertext = await this.readCiphertext();
-    if (!ciphertext) {
-      throw new VaultUninitializedError();
-    }
-    const data = await decryptVaultJson<VaultData>(
-      ciphertext,
-      currentPassphrase,
-    );
-    const normalized = isVaultData(data)
-      ? cloneVaultData(data)
-      : createEmptyVaultData();
-    await this.initializeVault(newPassphrase, normalized);
+    return this.withWriteLock(async () => {
+      if (typeof newPassphrase !== 'string' || newPassphrase.length === 0) {
+        throw new Error('New passphrase must not be empty.');
+      }
+      const meta = await this.readMetadata();
+      if (meta.mode !== 'vault') {
+        throw new Error('Passphrase changes are only supported in vault mode.');
+      }
+      const ciphertext = await this.readCiphertext();
+      if (!ciphertext) {
+        throw new VaultUninitializedError();
+      }
+      const data = await decryptVaultJson<VaultData>(
+        ciphertext,
+        currentPassphrase,
+      );
+      const normalized = isVaultData(data)
+        ? cloneVaultData(data)
+        : createEmptyVaultData();
+      await this.initializeVaultInternal(newPassphrase, normalized);
+    });
   }
 
   private async readUnlockedData(): Promise<{
@@ -679,18 +734,18 @@ export class VaultStore {
   }
 
   private async persistVaultData(
-    mode: VaultMode,
     data: VaultData,
     passphrase?: string,
   ): Promise<void> {
+    // Re-read authoritative metadata inside the write lock immediately before persisting.
     const meta = await this.readMetadata();
 
-    if (mode === 'convenience') {
+    if (meta.mode === 'convenience') {
       await this.writeConvenienceData(data, meta.allowUnrestrictedLocalStorage);
       return;
     }
 
-    if (mode === 'session') {
+    if (meta.mode === 'session') {
       await this.writeSessionData(data);
       await this.scheduleAutoLock(meta.autoLockMinutes);
       return;
@@ -776,25 +831,27 @@ export class VaultStore {
     options: { passphrase?: string } = {},
   ): Promise<ProviderCredential> {
     assertSafeProviderId(credential.providerId);
-    const { mode, data } = await this.readUnlockedData();
-    const record: ProviderCredential = {
-      providerId: credential.providerId,
-      apiKey: credential.apiKey,
-      ...(credential.baseUrl !== undefined
-        ? { baseUrl: credential.baseUrl }
-        : {}),
-      ...(credential.organizationId !== undefined
-        ? { organizationId: credential.organizationId }
-        : {}),
-      ...(credential.headers !== undefined
-        ? { headers: { ...credential.headers } }
-        : {}),
-      updatedAt: credential.updatedAt ?? Date.now(),
-    };
+    return this.withWriteLock(async () => {
+      const { data } = await this.readUnlockedData();
+      const record: ProviderCredential = {
+        providerId: credential.providerId,
+        apiKey: credential.apiKey,
+        ...(credential.baseUrl !== undefined
+          ? { baseUrl: credential.baseUrl }
+          : {}),
+        ...(credential.organizationId !== undefined
+          ? { organizationId: credential.organizationId }
+          : {}),
+        ...(credential.headers !== undefined
+          ? { headers: { ...credential.headers } }
+          : {}),
+        updatedAt: credential.updatedAt ?? Date.now(),
+      };
 
-    data.credentials[record.providerId] = record;
-    await this.persistVaultData(mode, data, options.passphrase);
-    return cloneCredential(record);
+      data.credentials[record.providerId] = record;
+      await this.persistVaultData(data, options.passphrase);
+      return cloneCredential(record);
+    });
   }
 
   async removeCredential(
@@ -802,24 +859,28 @@ export class VaultStore {
     options: { passphrase?: string } = {},
   ): Promise<boolean> {
     assertSafeProviderId(providerId);
-    const { mode, data } = await this.readUnlockedData();
-    if (!Object.hasOwn(data.credentials, providerId)) {
-      return false;
-    }
-    delete data.credentials[providerId];
-    await this.persistVaultData(mode, data, options.passphrase);
-    return true;
+    return this.withWriteLock(async () => {
+      const { data } = await this.readUnlockedData();
+      if (!Object.hasOwn(data.credentials, providerId)) {
+        return false;
+      }
+      delete data.credentials[providerId];
+      await this.persistVaultData(data, options.passphrase);
+      return true;
+    });
   }
 
   async clearAll(): Promise<void> {
-    this.activeKeyContext = null;
-    await this.clearSessionData();
-    await this.local.remove([
-      VAULT_META_KEY,
-      VAULT_CIPHERTEXT_KEY,
-      VAULT_CONVENIENCE_KEY,
-    ]);
-    await this.alarms.clear(VAULT_AUTOLOCK_ALARM);
+    return this.withWriteLock(async () => {
+      this.activeKeyContext = null;
+      await this.clearSessionData();
+      await this.local.remove([
+        VAULT_META_KEY,
+        VAULT_CIPHERTEXT_KEY,
+        VAULT_CONVENIENCE_KEY,
+      ]);
+      await this.alarms.clear(VAULT_AUTOLOCK_ALARM);
+    });
   }
 }
 
