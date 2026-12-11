@@ -189,7 +189,8 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
 
     expect(result.fileInputs).toHaveLength(1);
     expect(result.fileInputs[0]).toMatchObject({
-      name: 'Upload Avatar',
+      ref: expect.stringMatching(/^f0_e\d+$/),
+      name: '',
       accept: '.png,.jpg',
       multiple: true,
     });
@@ -536,5 +537,37 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
       expect(serializedRedacted).not.toContain(marker);
       expect(framed).not.toContain(marker);
     }
+  });
+
+  it('sets fileInputs[].name to empty string unconditionally so file input aria-labels never leak (INV-007)', () => {
+    document.body.innerHTML = `
+      <input id="doc" type="file" aria-label="Upload secret-marker-file" accept=".pdf" />
+    `;
+
+    const res = distillFrame({ frameId: 0 });
+    expect(res.skipped).toBe(false);
+    if (res.skipped) return;
+
+    expect(res.fileInputs).toHaveLength(1);
+    expect(res.fileInputs[0]).toMatchObject({
+      ref: expect.stringMatching(/^f0_e\d+$/),
+      name: '',
+      accept: '.pdf',
+    });
+
+    const framer = createPromptFramer();
+    const framed = framer.frameUntrusted(
+      'dom_snapshot',
+      JSON.stringify({
+        elements: res.elements,
+        fileInputs: res.fileInputs,
+        tree: res.tree,
+      }),
+    );
+
+    expect(JSON.stringify(res.fileInputs)).not.toContain('secret-marker-file');
+    expect(JSON.stringify(res.elements)).not.toContain('secret-marker-file');
+    expect(JSON.stringify(res.tree)).not.toContain('secret-marker-file');
+    expect(framed).not.toContain('secret-marker-file');
   });
 });

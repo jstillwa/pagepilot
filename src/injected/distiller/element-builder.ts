@@ -4,10 +4,7 @@ import type {
   ScrollMetrics,
   SelectOptionInfo,
 } from '../../driver/types';
-import {
-  isSecretFieldName,
-  type SensitiveRectReason,
-} from '../../safety/secret-patterns';
+import type { SensitiveRectReason } from '../../safety/secret-patterns';
 import {
   collectVisibleText,
   getAccessibleName,
@@ -189,11 +186,9 @@ export function buildDistilledElement(
     const fileInput = el as HTMLInputElement;
     if (fileInput.accept) distilled.accept = fileInput.accept;
     if (fileInput.multiple) distilled.multiple = true;
-    const rawFileLabel = getAccessibleName(el, includeHidden);
-    const rawFileName = rawFileLabel || fileInput.name || 'file';
     fileInputs.push({
       ref: assignedRef,
-      name: isSecretFieldName(rawFileName) ? 'file' : rawFileName,
+      name: '',
       accept: fileInput.accept || undefined,
       multiple: fileInput.multiple || undefined,
     });
