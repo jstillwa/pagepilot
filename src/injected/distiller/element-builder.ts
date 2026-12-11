@@ -4,7 +4,10 @@ import type {
   ScrollMetrics,
   SelectOptionInfo,
 } from '../../driver/types';
-import type { SensitiveRectReason } from '../../safety/secret-patterns';
+import {
+  isSecretFieldName,
+  type SensitiveRectReason,
+} from '../../safety/secret-patterns';
 import {
   collectVisibleText,
   getAccessibleName,
@@ -117,7 +120,7 @@ export function buildDistilledElement(
     sensitiveReason,
   } = input;
 
-  const name = getAccessibleName(el, includeHidden);
+  const name = sensitiveReason ? '' : getAccessibleName(el, includeHidden);
   const owningForm = el.closest?.('form') as HTMLFormElement | null;
   const formAction = owningForm?.getAttribute('action') || undefined;
   const formMethod = owningForm?.getAttribute('method') || undefined;
@@ -161,7 +164,7 @@ export function buildDistilledElement(
   };
 
   if (value !== undefined) distilled.value = value;
-  if (tag === 'input' || tag === 'textarea') {
+  if (!sensitiveReason && (tag === 'input' || tag === 'textarea')) {
     const ph = el.getAttribute('placeholder');
     if (ph) distilled.placeholder = ph;
   }
@@ -186,9 +189,11 @@ export function buildDistilledElement(
     const fileInput = el as HTMLInputElement;
     if (fileInput.accept) distilled.accept = fileInput.accept;
     if (fileInput.multiple) distilled.multiple = true;
+    const rawFileLabel = getAccessibleName(el, includeHidden);
+    const rawFileName = rawFileLabel || fileInput.name || 'file';
     fileInputs.push({
       ref: assignedRef,
-      name: name || fileInput.name || 'file',
+      name: isSecretFieldName(rawFileName) ? 'file' : rawFileName,
       accept: fileInput.accept || undefined,
       multiple: fileInput.multiple || undefined,
     });

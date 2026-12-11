@@ -203,7 +203,9 @@ export function distillFrame(
     if (assignedRef) treeNode.ref = assignedRef;
     const nodeName = distilledEl
       ? distilledEl.name
-      : getAccessibleName(el, includeHidden);
+      : sensitiveReason
+        ? ''
+        : getAccessibleName(el, includeHidden);
     if (nodeName) treeNode.name = nodeName;
     if (role === 'heading' && /^h[1-6]$/.test(tag)) {
       treeNode.level = Number.parseInt(tag.slice(1), 10);

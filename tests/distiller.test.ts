@@ -5,6 +5,8 @@ import {
   distillFrame,
   resolveElementRef,
 } from '../src/injected/distiller';
+import { createPromptFramer } from '../src/safety/prompt-framing';
+import { redactSnapshot, type SnapshotElement } from '../src/safety/redactor';
 
 describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
   beforeEach(() => {
@@ -271,11 +273,13 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
     expect(res.skipped).toBe(false);
     if (res.skipped) return;
 
-    const pwEl = res.elements.find((e) => e.name === 'Password');
-    const otpEl = res.elements.find((e) => e.name === 'OTP');
+    const pwEl = res.elements.find((e) => e.inputType === 'password');
+    const otpEl = res.elements.find((e) => e.autocomplete === 'one-time-code');
     expect(pwEl?.sensitive).toBe(true);
+    expect(pwEl?.name).toBe('');
     expect(pwEl?.value).toBe('[REDACTED]');
     expect(otpEl?.sensitive).toBe(true);
+    expect(otpEl?.name).toBe('');
     expect(otpEl?.value).toBe('[REDACTED]');
     expect(res.sensitiveRects).toEqual([
       { x: 10, y: 20, width: 200, height: 36 },
@@ -350,8 +354,9 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
     expect(res.skipped).toBe(false);
     if (res.skipped) return;
 
-    const apiKeyEl = res.elements.find((e) => e.name === 'API Key');
+    const apiKeyEl = res.elements.find((e) => e.tag === 'textarea');
     expect(apiKeyEl?.sensitive).toBe(true);
+    expect(apiKeyEl?.name).toBe('');
     expect(apiKeyEl?.value).toBe('[REDACTED]');
 
     const serializedTree = JSON.stringify(res.tree);
@@ -472,5 +477,64 @@ describe('ARIA/DOM distiller (src/injected/distiller.ts)', () => {
     const taEl = res.elements.find((e) => e.tag === 'textarea');
     expect(taEl?.sensitive).toBe(true);
     expect(taEl?.sensitiveReason).toBe('secret_field');
+  });
+
+  it('masks sensitive aria-label, placeholder, and treeNode name at extraction time before redactSnapshot and PromptFramer (INV-007)', () => {
+    document.body.innerHTML = `
+      <form>
+        <input id="pwd" type="password" aria-label="Secret: distinct-marker-1" placeholder="ph-secret" value="raw-pw" />
+        <textarea id="ta" name="api_key" aria-label="Key: distinct-marker-2">val</textarea>
+      </form>
+    `;
+
+    const res = distillFrame({ frameId: 0 });
+    expect(res.skipped).toBe(false);
+    if (res.skipped) return;
+
+    const pwdEl = res.elements.find((e) => e.inputType === 'password');
+    const taEl = res.elements.find((e) => e.tag === 'textarea');
+    expect(pwdEl?.sensitive).toBe(true);
+    expect(pwdEl?.name).toBe('');
+    expect(pwdEl?.placeholder).toBeUndefined();
+    expect(pwdEl?.value).toBe('[REDACTED]');
+    expect(taEl?.sensitive).toBe(true);
+    expect(taEl?.name).toBe('');
+    expect(taEl?.placeholder).toBeUndefined();
+    expect(taEl?.value).toBe('[REDACTED]');
+
+    const snapshotElements: SnapshotElement[] = res.elements.map((el) => ({
+      ref: el.ref,
+      frameId: el.frameId,
+      tagName: el.tag,
+      role: el.role,
+      inputType: el.inputType,
+      autocomplete: el.autocomplete,
+      accessibleName: el.name,
+      placeholder: el.placeholder,
+      value: el.value,
+      rect: el.rect,
+      sensitive: el.sensitive,
+    }));
+    const redacted = redactSnapshot(snapshotElements);
+    const framer = createPromptFramer();
+    const framed = framer.frameUntrusted(
+      'dom_snapshot',
+      JSON.stringify({ elements: redacted.redacted, tree: res.tree }),
+    );
+
+    const serializedElements = JSON.stringify(res.elements);
+    const serializedTree = JSON.stringify(res.tree);
+    const serializedRedacted = JSON.stringify(redacted.redacted);
+    for (const marker of [
+      'distinct-marker-1',
+      'ph-secret',
+      'distinct-marker-2',
+      'raw-pw',
+    ]) {
+      expect(serializedElements).not.toContain(marker);
+      expect(serializedTree).not.toContain(marker);
+      expect(serializedRedacted).not.toContain(marker);
+      expect(framed).not.toContain(marker);
+    }
   });
 });
