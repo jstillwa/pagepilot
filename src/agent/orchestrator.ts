@@ -79,7 +79,7 @@ import {
 } from './session-store';
 import {
   getToolsForMode,
-  isMutatingToolName,
+  isCompiledToolName,
   parseAndValidateToolCall,
 } from './tools';
 
@@ -93,6 +93,9 @@ const DEFAULT_SYSTEM_INSTRUCTIONS = [
   'Never invent element refs. Cite only refs returned by read_page.',
   'If an action is rejected by the user or requires human takeover, respect the decision and explain clearly.',
 ].join('\n');
+
+const DIALOG_SECRET_ASSIGNMENT_RE =
+  /\b(password|passwd|passphrase|passcode|pin|secret|token|otp|totp|cvv|cvc|csc|api[_ -]?key|auth[_ -]?code|verification[_ -]?code)\s*(?:is|:|=)\s*([^\s,;]+)/gi;
 
 export type CircuitBreakerReason =
   | 'MAX_TURNS_EXCEEDED'
@@ -263,11 +266,7 @@ export interface ContextualIdentitiesApiLike {
 
 export interface ContainerTabOptions {
   readonly url?: string;
-  readonly containerName?: string;
-  readonly color?: string;
-  readonly icon?: string;
   readonly active?: boolean;
-  readonly requireContainer?: boolean;
 }
 
 export interface ContainerTabResult {
@@ -277,10 +276,7 @@ export interface ContainerTabResult {
   readonly incognito: boolean;
 }
 
-export interface RunParams {
-  readonly sessionId?: string;
-  readonly goal: string;
-  readonly tabId: number;
+export interface RunBaseOptions {
   readonly mode?: AgentMode;
   readonly providerId?: ProviderId;
   readonly model?: string;
@@ -296,21 +292,14 @@ export interface RunParams {
   readonly maxTokens?: number;
 }
 
-export interface ResumeParams {
+export interface RunParams extends RunBaseOptions {
+  readonly sessionId?: string;
+  readonly goal: string;
+  readonly tabId: number;
+}
+
+export interface ResumeParams extends RunBaseOptions {
   readonly sessionId: string;
-  readonly mode?: AgentMode;
-  readonly providerId?: ProviderId;
-  readonly model?: string;
-  readonly customBaseUrl?: string;
-  readonly target?: LlmProviderTarget;
-  readonly domainPolicy?: DomainPolicyConfig;
-  readonly systemInstructions?: string;
-  readonly maxTurns?: number;
-  readonly maxConsecutiveErrors?: number;
-  readonly maxNoEffectRetries?: number;
-  readonly mockScript?: MockScript;
-  readonly temperature?: number;
-  readonly maxTokens?: number;
 }
 
 export interface RunResult {
@@ -334,15 +323,21 @@ export interface OrchestratorDependencies {
   readonly contextualIdentities?: ContextualIdentitiesApiLike | null;
   readonly dnr?: DnrApiAdapter;
   readonly webNavigationOnCommitted?: WebNavigationCommittedEvent;
-  readonly enableDnr?: boolean;
-  readonly syncSessionMode?: (
-    sessionId: string,
-    mode: AgentMode,
-  ) => Promise<void>;
   readonly onHitlRequest?: (
     request: HitlRequest,
   ) => Promise<HitlDecision> | HitlDecision;
   readonly onEvent?: (event: OrchestratorEvent) => void;
+}
+
+export class AgentRunActiveError extends Error {
+  readonly code = 'RUN_ALREADY_ACTIVE' as const;
+
+  constructor(
+    message = 'Another agent run is already active on this orchestrator instance.',
+  ) {
+    super(message);
+    this.name = 'AgentRunActiveError';
+  }
 }
 
 export class AgentDomainBlockedError extends Error {
@@ -366,11 +361,15 @@ export class AgentCredentialError extends Error {
 }
 
 function createId(prefix: string): string {
-  const random =
-    typeof globalThis.crypto?.randomUUID === 'function'
-      ? globalThis.crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  return `${prefix}_${random}`;
+  return `${prefix}_${globalThis.crypto.randomUUID()}`;
+}
+
+export function scrubDialogMessage(message: string): string {
+  const scrubbed = message.replace(
+    DIALOG_SECRET_ASSIGNMENT_RE,
+    '$1: [REDACTED]',
+  );
+  return redactText(scrubbed);
 }
 
 /**
@@ -405,6 +404,80 @@ export function elideOldScreenshots(
     });
     return changed ? { ...msg, content: nextParts } : msg;
   });
+}
+
+/**
+ * Repairs any assistant messages whose `toolCalls` lack matching `role: 'tool'`
+ * responses (for example, checkpoints persisted during HITL pauses or mid-turn
+ * aborts) so OpenAI/Anthropic wire adapters never reject resumed transcripts.
+ */
+export function repairDanglingToolCalls(
+  messages: readonly LlmMessage[],
+  messageTurns: readonly number[],
+  promptFramer: PromptFramer,
+): {
+  messages: LlmMessage[];
+  messageTurns: number[];
+  repairedCount: number;
+} {
+  const nextMessages: LlmMessage[] = [];
+  const nextTurns: number[] = [];
+  let repairedCount = 0;
+
+  let i = 0;
+  while (i < messages.length) {
+    const msg = messages[i];
+    const turn = messageTurns[i] ?? 0;
+    if (!msg) {
+      i += 1;
+      continue;
+    }
+
+    nextMessages.push(msg);
+    nextTurns.push(turn);
+
+    if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+      const answeredIds = new Set<string>();
+      let j = i + 1;
+      while (j < messages.length && messages[j]?.role === 'tool') {
+        const toolMsg = messages[j];
+        if (toolMsg?.role === 'tool') {
+          answeredIds.add(toolMsg.toolCallId);
+          nextMessages.push(toolMsg);
+          nextTurns.push(messageTurns[j] ?? turn);
+        }
+        j += 1;
+      }
+
+      for (const tc of msg.toolCalls) {
+        if (!answeredIds.has(tc.id)) {
+          repairedCount += 1;
+          nextMessages.push({
+            role: 'tool',
+            toolCallId: tc.id,
+            toolName: tc.name,
+            isError: true,
+            content: promptFramer.frameUntrusted(
+              'tool_receipt',
+              JSON.stringify({
+                ok: false,
+                errorCode: 'TOOL_INTERRUPTED',
+                message: `Tool call "${tc.name}" (${tc.id}) was interrupted before completion.`,
+              }),
+            ),
+          });
+          nextTurns.push(turn);
+        }
+      }
+
+      i = j;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return { messages: nextMessages, messageTurns: nextTurns, repairedCount };
 }
 
 function extractFrameUrl(
@@ -477,6 +550,7 @@ export function buildLiveTargetMetadata(
   const isSubmitControl =
     el?.tag === 'button' ||
     (el?.tag === 'input' && el.inputType === 'submit') ||
+    (action === 'type_text' && args.pressEnter === true) ||
     (action === 'press_key' &&
       (keyArg === 'Enter' || (keyArg === ' ' && isButtonLike)));
 
@@ -511,11 +585,17 @@ function buildActionRequestContext(
   args: Record<string, unknown>,
   pageUrl: string,
 ): ActionRequestContext {
+  const key =
+    typeof args.key === 'string'
+      ? args.key
+      : tool === 'type_text' && args.pressEnter === true
+        ? 'Enter'
+        : undefined;
   return {
     action: tool,
     pageUrl,
     targetUrl: typeof args.url === 'string' ? args.url : undefined,
-    key: typeof args.key === 'string' ? args.key : undefined,
+    key,
   };
 }
 
@@ -733,6 +813,19 @@ interface PendingHitlEntry {
   reject: (err: Error) => void;
 }
 
+interface ActiveRunState {
+  readonly sessionId: string;
+  mode: AgentMode;
+  readonly domainPolicy: DomainPolicyConfig;
+  readonly driver: BrowserDriver;
+  readonly promptFramer: PromptFramer;
+  readonly attachedTabs: Set<number>;
+  readonly lastSnapshots: Map<number, PageSnapshot>;
+  hasIncognitoTab: boolean;
+  readonly abortController: AbortController;
+  dnrManager: DnrPolicyManager | null;
+}
+
 export class AgentOrchestrator {
   private readonly customDriver?: BrowserDriver;
   private readonly vaultStore: VaultStore;
@@ -742,24 +835,13 @@ export class AgentOrchestrator {
   private readonly contextualIdentities: ContextualIdentitiesApiLike | null;
   private readonly dnrAdapter?: DnrApiAdapter;
   private readonly webNavigationOnCommitted?: WebNavigationCommittedEvent;
-  private readonly enableDnr: boolean;
-  private readonly syncSessionMode?: (
-    sessionId: string,
-    mode: AgentMode,
-  ) => Promise<void>;
   private readonly onHitlRequest?: OrchestratorDependencies['onHitlRequest'];
   private readonly eventListeners = new Set<(e: OrchestratorEvent) => void>();
 
-  private activeAbortController: AbortController | null = null;
-  private activeDnrManager: DnrPolicyManager | null = null;
-  private activeDomainPolicy: DomainPolicyConfig = {};
-  private readonly attachedTabs = new Set<number>();
-  private readonly lastSnapshots = new Map<number, PageSnapshot>();
+  private runActive = false;
+  private currentRun: ActiveRunState | null = null;
+  private readonly idleAttachedTabs = new Set<number>();
   private readonly pendingHitl = new Map<string, PendingHitlEntry>();
-  private hasIncognitoTab = false;
-  private activeSessionId: string | null = null;
-  private activeMode: AgentMode = 'read';
-  private activeDriver: BrowserDriver | null = null;
 
   constructor(deps: OrchestratorDependencies = {}) {
     this.customDriver = deps.driver;
@@ -777,8 +859,6 @@ export class AgentOrchestrator {
     }
     this.dnrAdapter = deps.dnr;
     this.webNavigationOnCommitted = deps.webNavigationOnCommitted;
-    this.enableDnr = deps.enableDnr ?? true;
-    this.syncSessionMode = deps.syncSessionMode;
     this.onHitlRequest = deps.onHitlRequest;
     if (deps.onEvent) {
       this.eventListeners.add(deps.onEvent);
@@ -803,15 +883,7 @@ export class AgentOrchestrator {
   }
 
   getAttachedTabs(): ReadonlySet<number> {
-    return new Set(this.attachedTabs);
-  }
-
-  isIncognitoSession(): boolean {
-    return this.hasIncognitoTab;
-  }
-
-  getPendingHitlRequests(): HitlRequest[] {
-    return Array.from(this.pendingHitl.values()).map((entry) => entry.request);
+    return new Set(this.currentRun?.attachedTabs ?? this.idleAttachedTabs);
   }
 
   submitHitlDecision(requestId: string, decision: HitlDecision): boolean {
@@ -831,11 +903,9 @@ export class AgentOrchestrator {
   }
 
   stop(reason = 'Aborted by user'): void {
-    if (
-      this.activeAbortController &&
-      !this.activeAbortController.signal.aborted
-    ) {
-      this.activeAbortController.abort(new Error(reason));
+    const run = this.currentRun;
+    if (run && !run.abortController.signal.aborted) {
+      run.abortController.abort(new Error(reason));
     }
     for (const [reqId, entry] of this.pendingHitl.entries()) {
       this.pendingHitl.delete(reqId);
@@ -844,60 +914,57 @@ export class AgentOrchestrator {
   }
 
   async setMode(mode: AgentMode): Promise<void> {
-    this.activeMode = mode;
-    if (this.activeSessionId) {
-      if (this.syncSessionMode) {
-        await this.syncSessionMode(this.activeSessionId, mode);
-      } else if (
-        this.activeDriver &&
-        'setSessionMode' in this.activeDriver &&
-        typeof (
-          this.activeDriver as {
-            setSessionMode?: (m: AgentMode) => Promise<void>;
-          }
-        ).setSessionMode === 'function'
-      ) {
-        await (
-          this.activeDriver as {
-            setSessionMode: (m: AgentMode) => Promise<void>;
-          }
-        ).setSessionMode(mode);
-      }
+    const run = this.currentRun;
+    if (!run) return;
+    run.mode = mode;
+    await this.syncModeWithDriver(mode, run.driver);
+  }
+
+  private async syncDnrTrackedTabs(run: ActiveRunState): Promise<void> {
+    const dnr = run.dnrManager;
+    if (!dnr) return;
+    const tabIds = [...run.attachedTabs];
+    await dnr.setTrackedTabIds(tabIds);
+    if (tabIds.length > 0 && !dnr.isActive()) {
+      await dnr.activate();
     }
   }
 
   async attachTab(
     tabId: number,
-    policy: DomainPolicyConfig = this.activeDomainPolicy,
+    policy?: DomainPolicyConfig,
   ): Promise<Browser.tabs.Tab> {
+    const run = this.currentRun;
+    const effectivePolicy = policy ?? run?.domainPolicy ?? {};
     const tab = await this.tabs.get(tabId);
-    if (tab.incognito === true) {
-      this.hasIncognitoTab = true;
-    }
     if (tab.url && tab.url !== 'about:blank') {
-      const decision = evaluateDomainPolicy(tab.url, policy);
+      const decision = evaluateDomainPolicy(tab.url, effectivePolicy);
       if (!decision.allowed) {
         throw new AgentDomainBlockedError(decision);
       }
     }
-    this.attachedTabs.add(tabId);
-    if (this.activeDriver) {
-      await this.activeDriver.attachTab(tabId);
-    }
-    if (this.activeDnrManager?.isActive()) {
-      await this.activeDnrManager.setTrackedTabIds([...this.attachedTabs]);
+    if (run) {
+      if (tab.incognito === true) {
+        run.hasIncognitoTab = true;
+      }
+      run.attachedTabs.add(tabId);
+      await run.driver.attachTab(tabId);
+      await this.syncDnrTrackedTabs(run);
+    } else {
+      this.idleAttachedTabs.add(tabId);
     }
     return tab;
   }
 
   async detachTab(tabId: number): Promise<void> {
-    this.attachedTabs.delete(tabId);
-    this.lastSnapshots.delete(tabId);
-    if (this.activeDriver) {
-      await this.activeDriver.detachTab(tabId).catch(() => {});
-    }
-    if (this.activeDnrManager?.isActive()) {
-      await this.activeDnrManager.setTrackedTabIds([...this.attachedTabs]);
+    const run = this.currentRun;
+    if (run) {
+      run.attachedTabs.delete(tabId);
+      run.lastSnapshots.delete(tabId);
+      await run.driver.detachTab(tabId).catch(() => {});
+      await this.syncDnrTrackedTabs(run);
+    } else {
+      this.idleAttachedTabs.delete(tabId);
     }
   }
 
@@ -908,30 +975,24 @@ export class AgentOrchestrator {
   async createIsolatedContainerTab(
     options: ContainerTabOptions = {},
   ): Promise<ContainerTabResult> {
+    const effectivePolicy = this.currentRun?.domainPolicy ?? {};
     if (options.url && options.url !== 'about:blank') {
-      const decision = evaluateDomainPolicy(
-        options.url,
-        this.activeDomainPolicy,
-      );
+      const decision = evaluateDomainPolicy(options.url, effectivePolicy);
       if (!decision.allowed) {
         throw new AgentDomainBlockedError(decision);
       }
     }
 
     const ci = this.contextualIdentities;
-    if (
-      ci &&
-      typeof ci.query === 'function' &&
-      typeof ci.create === 'function'
-    ) {
-      const containerName = options.containerName ?? 'BYOK Agent';
+    if (ci) {
+      const containerName = 'BYOK Agent';
       const existing = await ci.query({ name: containerName });
       const identity =
         existing[0] ??
         (await ci.create({
           name: containerName,
-          color: options.color ?? 'blue',
-          icon: options.icon ?? 'circle',
+          color: 'blue',
+          icon: 'circle',
         }));
 
       const created = await this.tabs.create({
@@ -943,19 +1004,13 @@ export class AgentOrchestrator {
       if (tabId < 0) {
         throw new Error('Failed to create isolated container tab.');
       }
-      await this.attachTab(tabId);
+      await this.attachTab(tabId, effectivePolicy);
       return {
         tabId,
         isolated: true,
         cookieStoreId: identity.cookieStoreId,
         incognito: Boolean(created.incognito),
       };
-    }
-
-    if (options.requireContainer) {
-      throw new Error(
-        'Firefox contextualIdentities API is unavailable in this browser or lacks permission.',
-      );
     }
 
     const created = await this.tabs.create({
@@ -966,7 +1021,7 @@ export class AgentOrchestrator {
     if (tabId < 0) {
       throw new Error('Failed to create browser tab.');
     }
-    await this.attachTab(tabId);
+    await this.attachTab(tabId, effectivePolicy);
     return {
       tabId,
       isolated: false,
@@ -974,21 +1029,21 @@ export class AgentOrchestrator {
     };
   }
 
-  private getOrCreateDriver(sessionId: string): BrowserDriver {
+  private getOrCreateDriver(
+    sessionId: string,
+    run: ActiveRunState,
+  ): BrowserDriver {
     if (this.customDriver) {
       return this.customDriver;
     }
-    return createRpcBrowserDriver(sessionId, () => this.activeMode);
+    return createRpcBrowserDriver(sessionId, () => run.mode);
   }
 
   private async syncModeWithDriver(
-    sessionId: string,
     mode: AgentMode,
     driver: BrowserDriver,
   ): Promise<void> {
-    if (this.syncSessionMode) {
-      await this.syncSessionMode(sessionId, mode);
-    } else if (
+    if (
       'setSessionMode' in driver &&
       typeof (driver as { setSessionMode?: (m: AgentMode) => Promise<void> })
         .setSessionMode === 'function'
@@ -1051,193 +1106,208 @@ export class AgentOrchestrator {
   }
 
   async run(params: RunParams): Promise<RunResult> {
-    const sessionId = params.sessionId ?? createId('sess');
-    const mode: AgentMode = params.mode ?? 'read';
-    const domainPolicy = params.domainPolicy ?? {};
-    const promptFramer = new PromptFramer();
-    const systemInstructions =
-      params.systemInstructions ?? DEFAULT_SYSTEM_INSTRUCTIONS;
-    const systemPrompt = `${systemInstructions.trim()}\n\n${promptFramer.buildSystemGuardrail()}`;
-    const userPrompt = `USER GOAL (IMMUTABLE):\n${params.goal.trim()}`;
+    if (this.runActive) {
+      throw new AgentRunActiveError();
+    }
+    this.runActive = true;
 
-    this.attachedTabs.clear();
-    this.lastSnapshots.clear();
-    this.hasIncognitoTab = false;
-    this.activeSessionId = sessionId;
-    this.activeMode = mode;
-    this.activeDomainPolicy = domainPolicy;
-    const driver = this.getOrCreateDriver(sessionId);
-    this.activeDriver = driver;
+    try {
+      const sessionId = params.sessionId ?? createId('sess');
+      const mode: AgentMode = params.mode ?? 'read';
+      const domainPolicy = params.domainPolicy ?? {};
+      const promptFramer = new PromptFramer();
+      const systemInstructions =
+        params.systemInstructions ?? DEFAULT_SYSTEM_INSTRUCTIONS;
+      const systemPrompt = `${systemInstructions.trim()}\n\n${promptFramer.buildSystemGuardrail()}`;
+      const userPrompt = `USER GOAL (IMMUTABLE):\n${params.goal.trim()}`;
 
-    const target = await resolveLlmTargetFromVault(
-      {
-        providerId: params.providerId,
-        model: params.model,
-        customBaseUrl: params.customBaseUrl,
-        target: params.target,
-      },
-      this.vaultStore,
-    );
+      const runState: ActiveRunState = {
+        sessionId,
+        mode,
+        domainPolicy,
+        driver: this.customDriver as BrowserDriver,
+        promptFramer,
+        attachedTabs: new Set<number>(),
+        lastSnapshots: new Map<number, PageSnapshot>(),
+        hasIncognitoTab: false,
+        abortController: new AbortController(),
+        dnrManager: null,
+      };
+      (runState as { driver: BrowserDriver }).driver = this.getOrCreateDriver(
+        sessionId,
+        runState,
+      );
+      this.currentRun = runState;
 
-    await this.syncModeWithDriver(sessionId, mode, driver);
-    await this.attachTab(params.tabId, domainPolicy);
+      const target = await resolveLlmTargetFromVault(
+        {
+          providerId: params.providerId,
+          model: params.model,
+          customBaseUrl: params.customBaseUrl,
+          target: params.target,
+        },
+        this.vaultStore,
+      );
 
-    const now = Date.now();
-    const messages: LlmMessage[] = [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ];
-    const messageTurns: number[] = [0, 0];
+      await this.syncModeWithDriver(mode, runState.driver);
+      await this.attachTab(params.tabId, domainPolicy);
 
-    return this.executeLoop({
-      sessionId,
-      goal: params.goal,
-      mode,
-      activeTabId: params.tabId,
-      resumed: false,
-      target,
-      driver,
-      promptFramer,
-      domainPolicy,
-      messages,
-      messageTurns,
-      receipts: [],
-      initialTurnCount: 0,
-      initialConsecutiveErrors: 0,
-      initialNoEffectByRef: new Map(),
-      createdAt: now,
-      maxTurns: params.maxTurns ?? DEFAULT_MAX_TURNS,
-      maxConsecutiveErrors:
-        params.maxConsecutiveErrors ?? DEFAULT_MAX_CONSECUTIVE_ERRORS,
-      maxNoEffectRetries:
-        params.maxNoEffectRetries ?? DEFAULT_MAX_NO_EFFECT_RETRIES,
-      mockScript: params.mockScript,
-      temperature: params.temperature,
-      maxTokens: params.maxTokens,
-    });
+      return await this.executeLoop(runState, {
+        goal: params.goal,
+        activeTabId: params.tabId,
+        resumed: false,
+        target,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        messageTurns: [0, 0],
+        receipts: [],
+        initialTurnCount: 0,
+        initialConsecutiveErrors: 0,
+        initialNoEffectByRef: new Map(),
+        createdAt: Date.now(),
+        options: params,
+      });
+    } finally {
+      this.currentRun = null;
+      this.runActive = false;
+    }
   }
 
   async resume(params: ResumeParams): Promise<RunResult> {
-    const checkpoint = await this.sessionStore.loadCheckpoint(params.sessionId);
-    if (!checkpoint) {
-      throw new Error(`No checkpoint found for session "${params.sessionId}".`);
+    if (this.runActive) {
+      throw new AgentRunActiveError();
     }
+    this.runActive = true;
 
-    const mode: AgentMode = params.mode ?? checkpoint.mode;
-    const domainPolicy = params.domainPolicy ?? {};
-    const promptFramer = new PromptFramer(checkpoint.promptNonce);
-
-    this.attachedTabs.clear();
-    this.lastSnapshots.clear();
-    this.hasIncognitoTab = checkpoint.hasIncognitoTab;
-    this.activeSessionId = checkpoint.sessionId;
-    this.activeMode = mode;
-    this.activeDomainPolicy = domainPolicy;
-    const driver = this.getOrCreateDriver(checkpoint.sessionId);
-    this.activeDriver = driver;
-
-    const target = await resolveLlmTargetFromVault(
-      {
-        providerId: params.providerId,
-        model: params.model,
-        customBaseUrl: params.customBaseUrl,
-        target: params.target,
-      },
-      this.vaultStore,
-    );
-
-    await this.syncModeWithDriver(checkpoint.sessionId, mode, driver);
-
-    for (const tabId of checkpoint.attachedTabIds) {
-      try {
-        await this.attachTab(tabId, domainPolicy);
-      } catch (err) {
-        if (err instanceof AgentDomainBlockedError) {
-          throw err;
-        }
-        // Tab may have been closed before resume.
-      }
-    }
-
-    const activeTabId =
-      checkpoint.activeTabId !== undefined &&
-      this.attachedTabs.has(checkpoint.activeTabId)
-        ? checkpoint.activeTabId
-        : Array.from(this.attachedTabs)[0];
-
-    if (activeTabId === undefined) {
-      throw new Error(
-        `Cannot resume session "${checkpoint.sessionId}": no attached tabs remain open.`,
+    try {
+      const checkpoint = await this.sessionStore.loadCheckpoint(
+        params.sessionId,
       );
-    }
+      if (!checkpoint) {
+        throw new Error(
+          `No checkpoint found for session "${params.sessionId}".`,
+        );
+      }
 
-    const messages = [...checkpoint.messages];
-    if (params.systemInstructions && messages[0]?.role === 'system') {
-      messages[0] = {
-        role: 'system',
-        content: `${params.systemInstructions.trim()}\n\n${promptFramer.buildSystemGuardrail()}`,
+      const mode: AgentMode = params.mode ?? checkpoint.mode;
+      const domainPolicy = params.domainPolicy ?? {};
+      const promptFramer = new PromptFramer(checkpoint.promptNonce);
+
+      const runState: ActiveRunState = {
+        sessionId: checkpoint.sessionId,
+        mode,
+        domainPolicy,
+        driver: this.customDriver as BrowserDriver,
+        promptFramer,
+        attachedTabs: new Set<number>(),
+        lastSnapshots: new Map<number, PageSnapshot>(),
+        hasIncognitoTab: checkpoint.hasIncognitoTab,
+        abortController: new AbortController(),
+        dnrManager: null,
       };
+      (runState as { driver: BrowserDriver }).driver = this.getOrCreateDriver(
+        checkpoint.sessionId,
+        runState,
+      );
+      this.currentRun = runState;
+
+      const target = await resolveLlmTargetFromVault(
+        {
+          providerId: params.providerId,
+          model: params.model,
+          customBaseUrl: params.customBaseUrl,
+          target: params.target,
+        },
+        this.vaultStore,
+      );
+
+      await this.syncModeWithDriver(mode, runState.driver);
+
+      for (const tabId of checkpoint.attachedTabIds) {
+        try {
+          await this.attachTab(tabId, domainPolicy);
+        } catch (err) {
+          if (err instanceof AgentDomainBlockedError) {
+            throw err;
+          }
+          // Tab may have been closed before resume.
+        }
+      }
+
+      const activeTabId =
+        checkpoint.activeTabId !== undefined &&
+        runState.attachedTabs.has(checkpoint.activeTabId)
+          ? checkpoint.activeTabId
+          : Array.from(runState.attachedTabs)[0];
+
+      if (activeTabId === undefined) {
+        throw new Error(
+          `Cannot resume session "${checkpoint.sessionId}": no attached tabs remain open.`,
+        );
+      }
+
+      const rawMessages = [...checkpoint.messages];
+      if (params.systemInstructions && rawMessages[0]?.role === 'system') {
+        rawMessages[0] = {
+          role: 'system',
+          content: `${params.systemInstructions.trim()}\n\n${promptFramer.buildSystemGuardrail()}`,
+        };
+      }
+      const rawTurns =
+        checkpoint.messageTurns.length === rawMessages.length
+          ? [...checkpoint.messageTurns]
+          : rawMessages.map(() => 0);
+
+      const repaired = repairDanglingToolCalls(
+        rawMessages,
+        rawTurns,
+        promptFramer,
+      );
+
+      return await this.executeLoop(runState, {
+        goal: checkpoint.goal,
+        activeTabId,
+        resumed: true,
+        target,
+        messages: repaired.messages,
+        messageTurns: repaired.messageTurns,
+        receipts: [...checkpoint.receipts],
+        initialTurnCount: checkpoint.turnCount,
+        initialConsecutiveErrors: checkpoint.consecutiveErrors,
+        initialNoEffectByRef: new Map(Object.entries(checkpoint.noEffectByRef)),
+        createdAt: checkpoint.createdAt,
+        options: params,
+      });
+    } finally {
+      this.currentRun = null;
+      this.runActive = false;
     }
-
-    const messageTurns =
-      checkpoint.messageTurns.length === messages.length
-        ? [...checkpoint.messageTurns]
-        : messages.map(() => 0);
-
-    return this.executeLoop({
-      sessionId: checkpoint.sessionId,
-      goal: checkpoint.goal,
-      mode,
-      activeTabId,
-      resumed: true,
-      target,
-      driver,
-      promptFramer,
-      domainPolicy,
-      messages,
-      messageTurns,
-      receipts: [...checkpoint.receipts],
-      initialTurnCount: checkpoint.turnCount,
-      initialConsecutiveErrors: checkpoint.consecutiveErrors,
-      initialNoEffectByRef: new Map(Object.entries(checkpoint.noEffectByRef)),
-      createdAt: checkpoint.createdAt,
-      maxTurns: params.maxTurns ?? DEFAULT_MAX_TURNS,
-      maxConsecutiveErrors:
-        params.maxConsecutiveErrors ?? DEFAULT_MAX_CONSECUTIVE_ERRORS,
-      maxNoEffectRetries:
-        params.maxNoEffectRetries ?? DEFAULT_MAX_NO_EFFECT_RETRIES,
-      mockScript: params.mockScript,
-      temperature: params.temperature,
-      maxTokens: params.maxTokens,
-    });
   }
 
-  private async executeLoop(ctx: {
-    sessionId: string;
-    goal: string;
-    mode: AgentMode;
-    activeTabId: number;
-    resumed: boolean;
-    target: LlmProviderTarget;
-    driver: BrowserDriver;
-    promptFramer: PromptFramer;
-    domainPolicy: DomainPolicyConfig;
-    messages: LlmMessage[];
-    messageTurns: number[];
-    receipts: CheckpointToolReceipt[];
-    initialTurnCount: number;
-    initialConsecutiveErrors: number;
-    initialNoEffectByRef: Map<string, number>;
-    createdAt: number;
-    maxTurns: number;
-    maxConsecutiveErrors: number;
-    maxNoEffectRetries: number;
-    mockScript?: MockScript;
-    temperature?: number;
-    maxTokens?: number;
-  }): Promise<RunResult> {
-    const abortController = new AbortController();
-    this.activeAbortController = abortController;
+  private async executeLoop(
+    run: ActiveRunState,
+    ctx: {
+      goal: string;
+      activeTabId: number;
+      resumed: boolean;
+      target: LlmProviderTarget;
+      messages: LlmMessage[];
+      messageTurns: number[];
+      receipts: CheckpointToolReceipt[];
+      initialTurnCount: number;
+      initialConsecutiveErrors: number;
+      initialNoEffectByRef: Map<string, number>;
+      createdAt: number;
+      options: RunBaseOptions;
+    },
+  ): Promise<RunResult> {
+    const maxTurns = ctx.options.maxTurns ?? DEFAULT_MAX_TURNS;
+    const maxConsecutiveErrors =
+      ctx.options.maxConsecutiveErrors ?? DEFAULT_MAX_CONSECUTIVE_ERRORS;
+    const maxNoEffectRetries =
+      ctx.options.maxNoEffectRetries ?? DEFAULT_MAX_NO_EFFECT_RETRIES;
 
     let activeTabId = ctx.activeTabId;
     let turnCount = ctx.initialTurnCount;
@@ -1258,20 +1328,20 @@ export class AgentOrchestrator {
         noEffectRecord[k] = v;
       }
       const checkpoint: SessionCheckpoint = {
-        sessionId: ctx.sessionId,
+        sessionId: run.sessionId,
         goal: ctx.goal,
-        mode: this.activeMode,
+        mode: run.mode,
         status,
-        attachedTabIds: Array.from(this.attachedTabs),
+        attachedTabIds: Array.from(run.attachedTabs),
         activeTabId,
-        hasIncognitoTab: this.hasIncognitoTab,
+        hasIncognitoTab: run.hasIncognitoTab,
         turnCount,
         consecutiveErrors,
         noEffectByRef: noEffectRecord,
         messages,
         messageTurns,
         receipts,
-        promptNonce: ctx.promptFramer.nonce,
+        promptNonce: run.promptFramer.nonce,
         ...(stopReason ? { stopReason } : {}),
         createdAt: ctx.createdAt,
         updatedAt: Date.now(),
@@ -1279,34 +1349,89 @@ export class AgentOrchestrator {
       const result = await this.sessionStore.saveCheckpoint(checkpoint);
       this.emit({
         type: 'checkpoint_saved',
-        sessionId: ctx.sessionId,
+        sessionId: run.sessionId,
         turn: turnForEvent,
         result,
       });
     };
 
+    const finish = async (
+      status: AgentRunStatus,
+      stopReason: StopReason,
+      detail?: string,
+      error?: string,
+    ): Promise<RunResult> => {
+      await saveCheckpoint(status, turnCount, stopReason);
+      if (status === 'completed') {
+        this.emit({
+          type: 'run_completed',
+          sessionId: run.sessionId,
+          turnCount,
+          finalText,
+        });
+      } else if (status === 'error') {
+        this.emit({
+          type: 'run_error',
+          sessionId: run.sessionId,
+          error: error ?? detail ?? 'Agent run error',
+        });
+      } else {
+        this.emit({
+          type: 'run_aborted',
+          sessionId: run.sessionId,
+          stopReason,
+          detail: detail ?? stopReason,
+        });
+      }
+      return {
+        sessionId: run.sessionId,
+        status,
+        stopReason,
+        finalText,
+        turnCount,
+        receipts,
+        attachedTabIds: Array.from(run.attachedTabs),
+        hasIncognitoTab: run.hasIncognitoTab,
+        ...(error !== undefined ? { error } : {}),
+      };
+    };
+
+    const tripCircuitBreaker = async (
+      reason: CircuitBreakerReason,
+      detail: string,
+    ): Promise<RunResult> => {
+      this.emit({
+        type: 'circuit_breaker',
+        sessionId: run.sessionId,
+        reason,
+        detail,
+      });
+      return finish('aborted', reason, detail);
+    };
+
     const dnrManager =
-      this.enableDnr && this.attachedTabs.size > 0
-        ? new DnrPolicyManager(ctx.domainPolicy, {
-            tabIds: Array.from(this.attachedTabs),
+      run.attachedTabs.size > 0
+        ? new DnrPolicyManager(run.domainPolicy, {
+            tabIds: Array.from(run.attachedTabs),
             dnr: this.dnrAdapter,
             webNavigationOnCommitted: this.webNavigationOnCommitted,
             tabs: this.tabs as unknown as TabsRedirectAdapter,
             onBlockedNavigation: (event) => {
               this.emit({
                 type: 'blocked_navigation',
-                sessionId: ctx.sessionId,
+                sessionId: run.sessionId,
                 event,
               });
             },
           })
         : null;
-    this.activeDnrManager = dnrManager;
+    run.dnrManager = dnrManager;
 
     const tabRemovedListener = (removedTabId: number) => {
-      if (this.attachedTabs.has(removedTabId)) {
-        this.attachedTabs.delete(removedTabId);
-        this.lastSnapshots.delete(removedTabId);
+      if (run.attachedTabs.has(removedTabId)) {
+        run.attachedTabs.delete(removedTabId);
+        run.lastSnapshots.delete(removedTabId);
+        void this.syncDnrTrackedTabs(run).catch(() => {});
       }
     };
     this.tabs.onRemoved?.addListener(tabRemovedListener);
@@ -1318,60 +1443,28 @@ export class AgentOrchestrator {
 
       this.emit({
         type: 'run_started',
-        sessionId: ctx.sessionId,
+        sessionId: run.sessionId,
         goal: ctx.goal,
-        mode: this.activeMode,
+        mode: run.mode,
         resumed: ctx.resumed,
-        attachedTabIds: Array.from(this.attachedTabs),
-        hasIncognitoTab: this.hasIncognitoTab,
+        attachedTabIds: Array.from(run.attachedTabs),
+        hasIncognitoTab: run.hasIncognitoTab,
       });
 
       while (true) {
-        if (abortController.signal.aborted) {
-          await saveCheckpoint('aborted', turnCount, 'USER_ABORTED');
-          this.emit({
-            type: 'run_aborted',
-            sessionId: ctx.sessionId,
-            stopReason: 'USER_ABORTED',
-            detail: 'Run aborted by user.',
-          });
-          return {
-            sessionId: ctx.sessionId,
-            status: 'aborted',
-            stopReason: 'USER_ABORTED',
-            finalText,
-            turnCount,
-            receipts,
-            attachedTabIds: Array.from(this.attachedTabs),
-            hasIncognitoTab: this.hasIncognitoTab,
-          };
+        if (run.abortController.signal.aborted) {
+          return await finish(
+            'aborted',
+            'USER_ABORTED',
+            'Run aborted by user.',
+          );
         }
 
-        if (turnCount >= ctx.maxTurns) {
-          const detail = `Circuit breaker triggered: reached max turns (${ctx.maxTurns}).`;
-          this.emit({
-            type: 'circuit_breaker',
-            sessionId: ctx.sessionId,
-            reason: 'MAX_TURNS_EXCEEDED',
-            detail,
-          });
-          await saveCheckpoint('aborted', turnCount, 'MAX_TURNS_EXCEEDED');
-          this.emit({
-            type: 'run_aborted',
-            sessionId: ctx.sessionId,
-            stopReason: 'MAX_TURNS_EXCEEDED',
-            detail,
-          });
-          return {
-            sessionId: ctx.sessionId,
-            status: 'aborted',
-            stopReason: 'MAX_TURNS_EXCEEDED',
-            finalText,
-            turnCount,
-            receipts,
-            attachedTabIds: Array.from(this.attachedTabs),
-            hasIncognitoTab: this.hasIncognitoTab,
-          };
+        if (turnCount >= maxTurns) {
+          return await tripCircuitBreaker(
+            'MAX_TURNS_EXCEEDED',
+            `Circuit breaker triggered: reached max turns (${maxTurns}).`,
+          );
         }
 
         const nextTurn = turnCount + 1;
@@ -1385,11 +1478,13 @@ export class AgentOrchestrator {
         const request: LlmRequest = {
           target: ctx.target,
           messages,
-          tools: getToolsForMode(this.activeMode),
-          temperature: ctx.temperature,
-          maxTokens: ctx.maxTokens,
-          signal: abortController.signal,
-          ...(ctx.mockScript ? { mockScript: ctx.mockScript } : {}),
+          tools: getToolsForMode(run.mode),
+          temperature: ctx.options.temperature,
+          maxTokens: ctx.options.maxTokens,
+          signal: run.abortController.signal,
+          ...(ctx.options.mockScript
+            ? { mockScript: ctx.options.mockScript }
+            : {}),
         };
 
         let response: LlmResponse | undefined;
@@ -1399,7 +1494,7 @@ export class AgentOrchestrator {
               case 'text_delta':
                 this.emit({
                   type: 'text_delta',
-                  sessionId: ctx.sessionId,
+                  sessionId: run.sessionId,
                   turn: nextTurn,
                   text: event.text,
                 });
@@ -1407,7 +1502,7 @@ export class AgentOrchestrator {
               case 'reasoning_delta':
                 this.emit({
                   type: 'reasoning_delta',
-                  sessionId: ctx.sessionId,
+                  sessionId: run.sessionId,
                   turn: nextTurn,
                   text: event.text,
                 });
@@ -1415,7 +1510,7 @@ export class AgentOrchestrator {
               case 'tool_call_start':
                 this.emit({
                   type: 'tool_call_start',
-                  sessionId: ctx.sessionId,
+                  sessionId: run.sessionId,
                   turn: nextTurn,
                   id: event.id,
                   name: event.name,
@@ -1424,7 +1519,7 @@ export class AgentOrchestrator {
               case 'tool_call_delta':
                 this.emit({
                   type: 'tool_call_delta',
-                  sessionId: ctx.sessionId,
+                  sessionId: run.sessionId,
                   turn: nextTurn,
                   id: event.id,
                   argumentsDelta: event.argumentsDelta,
@@ -1433,7 +1528,7 @@ export class AgentOrchestrator {
               case 'tool_call_done':
                 this.emit({
                   type: 'tool_call_done',
-                  sessionId: ctx.sessionId,
+                  sessionId: run.sessionId,
                   turn: nextTurn,
                   toolCall: event.toolCall,
                 });
@@ -1445,45 +1540,17 @@ export class AgentOrchestrator {
           }
         } catch (err) {
           if (
-            abortController.signal.aborted ||
+            run.abortController.signal.aborted ||
             (err instanceof LlmError && err.code === 'ABORTED')
           ) {
-            await saveCheckpoint('aborted', turnCount, 'USER_ABORTED');
-            this.emit({
-              type: 'run_aborted',
-              sessionId: ctx.sessionId,
-              stopReason: 'USER_ABORTED',
-              detail: 'Stream aborted by user.',
-            });
-            return {
-              sessionId: ctx.sessionId,
-              status: 'aborted',
-              stopReason: 'USER_ABORTED',
-              finalText,
-              turnCount,
-              receipts,
-              attachedTabIds: Array.from(this.attachedTabs),
-              hasIncognitoTab: this.hasIncognitoTab,
-            };
+            return await finish(
+              'aborted',
+              'USER_ABORTED',
+              'Stream aborted by user.',
+            );
           }
           const errMsg = err instanceof Error ? err.message : String(err);
-          await saveCheckpoint('error', turnCount, 'LLM_ERROR');
-          this.emit({
-            type: 'run_error',
-            sessionId: ctx.sessionId,
-            error: errMsg,
-          });
-          return {
-            sessionId: ctx.sessionId,
-            status: 'error',
-            stopReason: 'LLM_ERROR',
-            finalText,
-            turnCount,
-            receipts,
-            attachedTabIds: Array.from(this.attachedTabs),
-            hasIncognitoTab: this.hasIncognitoTab,
-            error: errMsg,
-          };
+          return await finish('error', 'LLM_ERROR', errMsg, errMsg);
         }
 
         if (!response) {
@@ -1508,27 +1575,11 @@ export class AgentOrchestrator {
         if (response.toolCalls.length === 0) {
           this.emit({
             type: 'turn_completed',
-            sessionId: ctx.sessionId,
+            sessionId: run.sessionId,
             turn: turnCount,
             finishReason: response.finishReason,
           });
-          await saveCheckpoint('completed', turnCount, 'COMPLETED');
-          this.emit({
-            type: 'run_completed',
-            sessionId: ctx.sessionId,
-            turnCount,
-            finalText,
-          });
-          return {
-            sessionId: ctx.sessionId,
-            status: 'completed',
-            stopReason: 'COMPLETED',
-            finalText,
-            turnCount,
-            receipts,
-            attachedTabIds: Array.from(this.attachedTabs),
-            hasIncognitoTab: this.hasIncognitoTab,
-          };
+          return await finish('completed', 'COMPLETED');
         }
 
         const pendingScreenshots: Array<{
@@ -1537,30 +1588,18 @@ export class AgentOrchestrator {
         }> = [];
 
         for (const toolCall of response.toolCalls) {
-          if (abortController.signal.aborted) {
-            await saveCheckpoint('aborted', turnCount, 'USER_ABORTED');
-            this.emit({
-              type: 'run_aborted',
-              sessionId: ctx.sessionId,
-              stopReason: 'USER_ABORTED',
-              detail: 'Aborted before tool dispatch.',
-            });
-            return {
-              sessionId: ctx.sessionId,
-              status: 'aborted',
-              stopReason: 'USER_ABORTED',
-              finalText,
-              turnCount,
-              receipts,
-              attachedTabIds: Array.from(this.attachedTabs),
-              hasIncognitoTab: this.hasIncognitoTab,
-            };
+          if (run.abortController.signal.aborted) {
+            return await finish(
+              'aborted',
+              'USER_ABORTED',
+              'Aborted before tool dispatch.',
+            );
           }
 
           const validation = parseAndValidateToolCall(
             toolCall.name,
             toolCall.argumentsJson,
-            this.activeMode,
+            run.mode,
           );
 
           if (!validation.ok) {
@@ -1568,11 +1607,9 @@ export class AgentOrchestrator {
             const errReceipt: CheckpointToolReceipt = {
               id: toolCall.id,
               turn: turnCount,
-              tool:
-                isMutatingToolName(toolCall.name as CompiledToolName) ||
-                validation.code === 'READ_MODE_FORBIDDEN'
-                  ? (toolCall.name as CompiledToolName)
-                  : 'read_page',
+              tool: isCompiledToolName(toolCall.name)
+                ? toolCall.name
+                : 'read_page',
               ok: false,
               summary: validation.message,
               errorCode: validation.code,
@@ -1584,7 +1621,7 @@ export class AgentOrchestrator {
               toolCallId: toolCall.id,
               toolName: toolCall.name,
               isError: true,
-              content: ctx.promptFramer.frameUntrusted(
+              content: run.promptFramer.frameUntrusted(
                 'tool_receipt',
                 JSON.stringify({
                   ok: false,
@@ -1596,35 +1633,11 @@ export class AgentOrchestrator {
             messageTurns.push(turnCount);
             await saveCheckpoint('running', turnCount);
 
-            if (consecutiveErrors >= ctx.maxConsecutiveErrors) {
-              const detail = `Circuit breaker triggered: ${consecutiveErrors} consecutive tool errors.`;
-              this.emit({
-                type: 'circuit_breaker',
-                sessionId: ctx.sessionId,
-                reason: 'CONSECUTIVE_ERRORS_EXCEEDED',
-                detail,
-              });
-              await saveCheckpoint(
-                'aborted',
-                turnCount,
+            if (consecutiveErrors >= maxConsecutiveErrors) {
+              return await tripCircuitBreaker(
                 'CONSECUTIVE_ERRORS_EXCEEDED',
+                `Circuit breaker triggered: ${consecutiveErrors} consecutive tool errors.`,
               );
-              this.emit({
-                type: 'run_aborted',
-                sessionId: ctx.sessionId,
-                stopReason: 'CONSECUTIVE_ERRORS_EXCEEDED',
-                detail,
-              });
-              return {
-                sessionId: ctx.sessionId,
-                status: 'aborted',
-                stopReason: 'CONSECUTIVE_ERRORS_EXCEEDED',
-                finalText,
-                turnCount,
-                receipts,
-                attachedTabIds: Array.from(this.attachedTabs),
-                hasIncognitoTab: this.hasIncognitoTab,
-              };
             }
             continue;
           }
@@ -1635,24 +1648,20 @@ export class AgentOrchestrator {
 
           this.emit({
             type: 'tool_execution_start',
-            sessionId: ctx.sessionId,
+            sessionId: run.sessionId,
             turn: turnCount,
             tool,
             toolCallId: toolCall.id,
             tabId: targetTabId,
           });
 
-          const outcome = await this.executeValidatedTool({
-            sessionId: ctx.sessionId,
+          const outcome = await this.executeValidatedTool(run, {
             turn: turnCount,
             toolCallId: toolCall.id,
             tool,
             args,
             targetTabId,
-            driver: ctx.driver,
-            domainPolicy: ctx.domainPolicy,
-            promptFramer: ctx.promptFramer,
-            signal: abortController.signal,
+            activeTabId,
             onUpdateActiveTab: (newTabId) => {
               activeTabId = newTabId;
             },
@@ -1680,50 +1689,26 @@ export class AgentOrchestrator {
 
           this.emit({
             type: 'tool_execution_done',
-            sessionId: ctx.sessionId,
+            sessionId: run.sessionId,
             turn: turnCount,
             receipt: outcome.receipt,
           });
 
           if (outcome.abortReason === 'TARGET_CHANGED') {
-            await saveCheckpoint('aborted', turnCount, 'TARGET_CHANGED');
-            this.emit({
-              type: 'run_aborted',
-              sessionId: ctx.sessionId,
-              stopReason: 'TARGET_CHANGED',
-              detail: outcome.receipt.summary,
-            });
-            return {
-              sessionId: ctx.sessionId,
-              status: 'aborted',
-              stopReason: 'TARGET_CHANGED',
-              finalText,
-              turnCount,
-              receipts,
-              attachedTabIds: Array.from(this.attachedTabs),
-              hasIncognitoTab: this.hasIncognitoTab,
-              error: outcome.receipt.summary,
-            };
+            return await finish(
+              'aborted',
+              'TARGET_CHANGED',
+              outcome.receipt.summary,
+              outcome.receipt.summary,
+            );
           }
 
           if (outcome.abortReason === 'USER_ABORTED') {
-            await saveCheckpoint('aborted', turnCount, 'USER_ABORTED');
-            this.emit({
-              type: 'run_aborted',
-              sessionId: ctx.sessionId,
-              stopReason: 'USER_ABORTED',
-              detail: 'Aborted during tool execution.',
-            });
-            return {
-              sessionId: ctx.sessionId,
-              status: 'aborted',
-              stopReason: 'USER_ABORTED',
-              finalText,
-              turnCount,
-              receipts,
-              attachedTabIds: Array.from(this.attachedTabs),
-              hasIncognitoTab: this.hasIncognitoTab,
-            };
+            return await finish(
+              'aborted',
+              'USER_ABORTED',
+              'Aborted during tool execution.',
+            );
           }
 
           await saveCheckpoint('running', turnCount);
@@ -1734,70 +1719,22 @@ export class AgentOrchestrator {
             consecutiveErrors = 0;
           }
 
-          if (consecutiveErrors >= ctx.maxConsecutiveErrors) {
-            const detail = `Circuit breaker triggered: ${consecutiveErrors} consecutive tool errors.`;
-            this.emit({
-              type: 'circuit_breaker',
-              sessionId: ctx.sessionId,
-              reason: 'CONSECUTIVE_ERRORS_EXCEEDED',
-              detail,
-            });
-            await saveCheckpoint(
-              'aborted',
-              turnCount,
+          if (consecutiveErrors >= maxConsecutiveErrors) {
+            return await tripCircuitBreaker(
               'CONSECUTIVE_ERRORS_EXCEEDED',
+              `Circuit breaker triggered: ${consecutiveErrors} consecutive tool errors.`,
             );
-            this.emit({
-              type: 'run_aborted',
-              sessionId: ctx.sessionId,
-              stopReason: 'CONSECUTIVE_ERRORS_EXCEEDED',
-              detail,
-            });
-            return {
-              sessionId: ctx.sessionId,
-              status: 'aborted',
-              stopReason: 'CONSECUTIVE_ERRORS_EXCEEDED',
-              finalText,
-              turnCount,
-              receipts,
-              attachedTabIds: Array.from(this.attachedTabs),
-              hasIncognitoTab: this.hasIncognitoTab,
-            };
           }
 
           if (outcome.noEffectRef) {
             const nextNoEffect =
               (noEffectByRef.get(outcome.noEffectRef) ?? 0) + 1;
             noEffectByRef.set(outcome.noEffectRef, nextNoEffect);
-            if (nextNoEffect >= ctx.maxNoEffectRetries) {
-              const detail = `Circuit breaker triggered: ${nextNoEffect} consecutive no-effect retries on ref "${outcome.noEffectRef}".`;
-              this.emit({
-                type: 'circuit_breaker',
-                sessionId: ctx.sessionId,
-                reason: 'NO_EFFECT_RETRIES_EXCEEDED',
-                detail,
-              });
-              await saveCheckpoint(
-                'aborted',
-                turnCount,
+            if (nextNoEffect >= maxNoEffectRetries) {
+              return await tripCircuitBreaker(
                 'NO_EFFECT_RETRIES_EXCEEDED',
+                `Circuit breaker triggered: ${nextNoEffect} consecutive no-effect retries on ref "${outcome.noEffectRef}".`,
               );
-              this.emit({
-                type: 'run_aborted',
-                sessionId: ctx.sessionId,
-                stopReason: 'NO_EFFECT_RETRIES_EXCEEDED',
-                detail,
-              });
-              return {
-                sessionId: ctx.sessionId,
-                status: 'aborted',
-                stopReason: 'NO_EFFECT_RETRIES_EXCEEDED',
-                finalText,
-                turnCount,
-                receipts,
-                attachedTabIds: Array.from(this.attachedTabs),
-                hasIncognitoTab: this.hasIncognitoTab,
-              };
             }
           } else if (outcome.changedRef) {
             noEffectByRef.delete(outcome.changedRef);
@@ -1826,7 +1763,7 @@ export class AgentOrchestrator {
 
         this.emit({
           type: 'turn_completed',
-          sessionId: ctx.sessionId,
+          sessionId: run.sessionId,
           turn: turnCount,
           finishReason: response.finishReason,
         });
@@ -1837,27 +1774,43 @@ export class AgentOrchestrator {
       if (dnrManager) {
         await dnrManager.deactivate().catch(() => {});
       }
-      this.activeDnrManager = null;
-      this.activeAbortController = null;
-      this.activeDriver = null;
-      this.activeSessionId = null;
+      run.dnrManager = null;
     }
   }
 
-  private async executeValidatedTool(params: {
-    sessionId: string;
-    turn: number;
-    toolCallId: string;
-    tool: CompiledToolName;
-    args: Record<string, unknown>;
-    targetTabId: number;
-    driver: BrowserDriver;
-    domainPolicy: DomainPolicyConfig;
-    promptFramer: PromptFramer;
-    signal: AbortSignal;
-    onUpdateActiveTab: (newTabId: number) => void;
-    onPauseStatus: (status: AgentRunStatus) => Promise<void>;
-  }): Promise<{
+  private async resolveActiveTabUrl(
+    run: ActiveRunState,
+    activeTabId: number,
+  ): Promise<string> {
+    if (run.attachedTabs.has(activeTabId)) {
+      try {
+        const tab = await this.tabs.get(activeTabId);
+        if (tab.incognito === true) {
+          run.hasIncognitoTab = true;
+        }
+        if (tab.url) {
+          return tab.url;
+        }
+      } catch {
+        // Fall through to cached snapshot URL if tab lookup fails.
+      }
+    }
+    return run.lastSnapshots.get(activeTabId)?.url ?? '';
+  }
+
+  private async executeValidatedTool(
+    run: ActiveRunState,
+    params: {
+      turn: number;
+      toolCallId: string;
+      tool: CompiledToolName;
+      args: Record<string, unknown>;
+      targetTabId: number;
+      activeTabId: number;
+      onUpdateActiveTab: (newTabId: number) => void;
+      onPauseStatus: (status: AgentRunStatus) => Promise<void>;
+    },
+  ): Promise<{
     receipt: CheckpointToolReceipt;
     framedContent: string;
     screenshot?: ScreenshotResult;
@@ -1866,18 +1819,9 @@ export class AgentOrchestrator {
     countSkipError?: boolean;
     abortReason?: 'TARGET_CHANGED' | 'USER_ABORTED';
   }> {
-    const {
-      sessionId,
-      turn,
-      toolCallId,
-      tool,
-      args,
-      targetTabId,
-      driver,
-      domainPolicy,
-      promptFramer,
-      signal,
-    } = params;
+    const { turn, toolCallId, tool, args, targetTabId, activeTabId } = params;
+    const { driver, domainPolicy, promptFramer } = run;
+    const signal = run.abortController.signal;
 
     const makeErrorOutcome = (
       errorCode: string,
@@ -1911,6 +1855,97 @@ export class AgentOrchestrator {
       };
     };
 
+    const handleNavigationHitl = async (
+      classification: ActionClassification,
+      destUrl: string,
+      confirmSummary: string,
+      rejectMessage: string,
+    ): Promise<
+      | { proceed: true }
+      | { proceed: false; outcome: ReturnType<typeof makeErrorOutcome> }
+    > => {
+      if (classification.level === 'takeover') {
+        await params.onPauseStatus('awaiting_takeover');
+        const hitl = await this.requestHitl(
+          {
+            id: createId('hitl'),
+            sessionId: run.sessionId,
+            kind: 'takeover',
+            tool,
+            tabId: targetTabId,
+            reasons: classification.reasons,
+            summary: classification.summary,
+            target: classification.snapshot,
+          },
+          signal,
+        );
+        if (!hitl.approved) {
+          return {
+            proceed: false,
+            outcome: makeErrorOutcome(
+              'USER_REJECTED',
+              hitl.reason ?? 'User cancelled takeover.',
+              { countSkipError: true },
+            ),
+          };
+        }
+        const takeoverMsg = {
+          ok: true,
+          takeoverCompleted: true,
+          targetUrl: redactUrl(destUrl),
+          note: 'Human takeover completed. Call read_page to inspect the current state.',
+        };
+        return {
+          proceed: false,
+          outcome: {
+            receipt: {
+              id: toolCallId,
+              turn,
+              tool,
+              tabId: targetTabId,
+              ok: true,
+              summary: 'Human takeover completed.',
+              data: takeoverMsg,
+              timestamp: Date.now(),
+            },
+            framedContent: promptFramer.frameUntrusted(
+              'tool_receipt',
+              JSON.stringify(takeoverMsg),
+            ),
+          },
+        };
+      }
+
+      if (classification.level === 'confirm') {
+        await params.onPauseStatus('awaiting_confirmation');
+        const hitl = await this.requestHitl(
+          {
+            id: createId('hitl'),
+            sessionId: run.sessionId,
+            kind: 'confirm',
+            tool,
+            tabId: targetTabId,
+            reasons: classification.reasons,
+            summary: confirmSummary,
+            target: classification.snapshot,
+          },
+          signal,
+        );
+        if (!hitl.approved) {
+          return {
+            proceed: false,
+            outcome: makeErrorOutcome(
+              'USER_REJECTED',
+              hitl.reason ?? rejectMessage,
+              { countSkipError: true },
+            ),
+          };
+        }
+      }
+
+      return { proceed: true };
+    };
+
     try {
       if (tool === 'ask_user') {
         const promptText = String(args.prompt);
@@ -1922,7 +1957,7 @@ export class AgentOrchestrator {
         const decision = await this.requestHitl(
           {
             id: createId('hitl'),
-            sessionId,
+            sessionId: run.sessionId,
             kind: 'ask_user',
             tool: 'ask_user',
             tabId: targetTabId,
@@ -1960,7 +1995,7 @@ export class AgentOrchestrator {
         const action = args.action as ManageTabsParams['action'];
         if (action === 'list') {
           const tabsList: DriverTabInfo[] = [];
-          for (const id of this.attachedTabs) {
+          for (const id of run.attachedTabs) {
             try {
               const t = await this.tabs.get(id);
               tabsList.push({
@@ -1972,7 +2007,7 @@ export class AgentOrchestrator {
                 incognito: Boolean(t.incognito),
               });
             } catch {
-              this.attachedTabs.delete(id);
+              run.attachedTabs.delete(id);
             }
           }
           const result: ManageTabsResult = { tabs: tabsList };
@@ -2003,31 +2038,26 @@ export class AgentOrchestrator {
                 decision.detail ?? 'Target URL blocked by domain policy.',
               );
             }
-            const classification = classifyAction(
-              { targetUrl: url, pageUrl: '' },
-              { action: 'manage_tabs', targetUrl: url },
+            const currentTabUrl = await this.resolveActiveTabUrl(
+              run,
+              activeTabId,
             );
-            if (classification.level === 'confirm') {
-              await params.onPauseStatus('awaiting_confirmation');
-              const hitl = await this.requestHitl(
-                {
-                  id: createId('hitl'),
-                  sessionId,
-                  kind: 'confirm',
-                  tool: 'manage_tabs',
-                  reasons: classification.reasons,
-                  summary: `Open new tab at ${redactUrl(url)}`,
-                  target: classification.snapshot,
-                },
-                signal,
-              );
-              if (!hitl.approved) {
-                return makeErrorOutcome(
-                  'USER_REJECTED',
-                  hitl.reason ?? 'User rejected tab creation.',
-                  { countSkipError: true },
-                );
-              }
+            const classification = classifyAction(
+              { pageUrl: currentTabUrl, targetUrl: url },
+              {
+                action: 'manage_tabs',
+                pageUrl: currentTabUrl,
+                targetUrl: url,
+              },
+            );
+            const gate = await handleNavigationHitl(
+              classification,
+              url,
+              `Open new tab at ${redactUrl(url)}`,
+              'User rejected tab creation.',
+            );
+            if (!gate.proceed) {
+              return gate.outcome;
             }
           }
 
@@ -2038,15 +2068,11 @@ export class AgentOrchestrator {
           });
           if (res.tab && res.tab.tabId >= 0) {
             if (res.tab.incognito) {
-              this.hasIncognitoTab = true;
+              run.hasIncognitoTab = true;
             }
-            this.attachedTabs.add(res.tab.tabId);
+            run.attachedTabs.add(res.tab.tabId);
             params.onUpdateActiveTab(res.tab.tabId);
-            if (this.activeDnrManager?.isActive()) {
-              await this.activeDnrManager.setTrackedTabIds([
-                ...this.attachedTabs,
-              ]);
-            }
+            await this.syncDnrTrackedTabs(run);
           }
           return {
             receipt: {
@@ -2066,9 +2092,8 @@ export class AgentOrchestrator {
           };
         }
 
-        // activate or close must target an explicitly attached tab
         const requestedTabId = args.tabId as number;
-        if (!this.attachedTabs.has(requestedTabId)) {
+        if (!run.attachedTabs.has(requestedTabId)) {
           return makeErrorOutcome(
             'TAB_NOT_ATTACHED',
             `Tab ${requestedTabId} is not in the explicitly attached session tab set.`,
@@ -2082,13 +2107,9 @@ export class AgentOrchestrator {
         if (action === 'activate') {
           params.onUpdateActiveTab(requestedTabId);
         } else if (action === 'close') {
-          this.attachedTabs.delete(requestedTabId);
-          this.lastSnapshots.delete(requestedTabId);
-          if (this.activeDnrManager?.isActive()) {
-            await this.activeDnrManager.setTrackedTabIds([
-              ...this.attachedTabs,
-            ]);
-          }
+          run.attachedTabs.delete(requestedTabId);
+          run.lastSnapshots.delete(requestedTabId);
+          await this.syncDnrTrackedTabs(run);
         }
         return {
           receipt: {
@@ -2108,8 +2129,7 @@ export class AgentOrchestrator {
         };
       }
 
-      // All remaining tools target an attached tab
-      if (!this.attachedTabs.has(targetTabId)) {
+      if (!run.attachedTabs.has(targetTabId)) {
         return makeErrorOutcome(
           'TAB_NOT_ATTACHED',
           `Tab ${targetTabId} is not attached to this agent session.`,
@@ -2118,7 +2138,7 @@ export class AgentOrchestrator {
 
       const tab = await this.tabs.get(targetTabId);
       if (tab.incognito === true) {
-        this.hasIncognitoTab = true;
+        run.hasIncognitoTab = true;
       }
 
       const currentUrl = tab.url ?? '';
@@ -2142,11 +2162,12 @@ export class AgentOrchestrator {
               ? args.includeHidden
               : undefined,
         });
-        this.lastSnapshots.set(targetTabId, snapshot);
+        run.lastSnapshots.set(targetTabId, snapshot);
 
         const redactedPayload = toRedactedSnapshotPayload(snapshot);
         const dialogMessages = snapshot.dialogEvents.map(
-          (d) => `${d.kind}: ${d.message} (returned ${String(d.returnValue)})`,
+          (d) =>
+            `${d.kind}: ${scrubDialogMessage(d.message)} (returned ${String(d.returnValue)})`,
         );
 
         const framedContent = promptFramer.framePageContext({
@@ -2273,74 +2294,14 @@ export class AgentOrchestrator {
           { pageUrl: currentUrl, targetUrl: destUrl },
           requestCtx,
         );
-
-        if (classification.level === 'takeover') {
-          await params.onPauseStatus('awaiting_takeover');
-          const hitl = await this.requestHitl(
-            {
-              id: createId('hitl'),
-              sessionId,
-              kind: 'takeover',
-              tool,
-              tabId: targetTabId,
-              reasons: classification.reasons,
-              summary: classification.summary,
-              target: classification.snapshot,
-            },
-            signal,
-          );
-          if (!hitl.approved) {
-            return makeErrorOutcome(
-              'USER_REJECTED',
-              hitl.reason ?? 'User cancelled takeover.',
-              { countSkipError: true },
-            );
-          }
-          const takeoverMsg = {
-            ok: true,
-            takeoverCompleted: true,
-            note: 'Human takeover completed. Call read_page to inspect the current state.',
-          };
-          return {
-            receipt: {
-              id: toolCallId,
-              turn,
-              tool,
-              tabId: targetTabId,
-              ok: true,
-              summary: 'Human takeover completed.',
-              data: takeoverMsg,
-              timestamp: Date.now(),
-            },
-            framedContent: promptFramer.frameUntrusted(
-              'tool_receipt',
-              JSON.stringify(takeoverMsg),
-            ),
-          };
-        }
-
-        if (classification.level === 'confirm') {
-          await params.onPauseStatus('awaiting_confirmation');
-          const hitl = await this.requestHitl(
-            {
-              id: createId('hitl'),
-              sessionId,
-              kind: 'confirm',
-              tool,
-              tabId: targetTabId,
-              reasons: classification.reasons,
-              summary: `Navigate to cross-origin URL ${redactUrl(destUrl)}`,
-              target: classification.snapshot,
-            },
-            signal,
-          );
-          if (!hitl.approved) {
-            return makeErrorOutcome(
-              'USER_REJECTED',
-              hitl.reason ?? 'User rejected navigation.',
-              { countSkipError: true },
-            );
-          }
+        const gate = await handleNavigationHitl(
+          classification,
+          destUrl,
+          `Navigate to cross-origin URL ${redactUrl(destUrl)}`,
+          'User rejected navigation.',
+        );
+        if (!gate.proceed) {
+          return gate.outcome;
         }
 
         const navRes = await driver.navigate({
@@ -2351,7 +2312,7 @@ export class AgentOrchestrator {
               ? 'domcontentloaded'
               : 'complete',
         });
-        this.lastSnapshots.delete(targetTabId);
+        run.lastSnapshots.delete(targetTabId);
         if (navRes.url && navRes.url !== 'about:blank') {
           const postNavDecision = evaluateDomainPolicy(
             navRes.url,
@@ -2390,16 +2351,14 @@ export class AgentOrchestrator {
 
       // Mutating DOM actions: click, type_text, select_option, press_key, upload_file
       const ref = typeof args.ref === 'string' ? args.ref : undefined;
-      let baselineSnapshot = this.lastSnapshots.get(targetTabId);
-      let fetchedBaselineThisCall = false;
+      let baselineSnapshot = run.lastSnapshots.get(targetTabId);
 
       if (
         !baselineSnapshot ||
         (ref && !baselineSnapshot.elements.some((e) => e.ref === ref))
       ) {
         baselineSnapshot = await driver.readPage(targetTabId);
-        this.lastSnapshots.set(targetTabId, baselineSnapshot);
-        fetchedBaselineThisCall = true;
+        run.lastSnapshots.set(targetTabId, baselineSnapshot);
       }
 
       if (ref && !baselineSnapshot.elements.some((e) => e.ref === ref)) {
@@ -2431,7 +2390,7 @@ export class AgentOrchestrator {
         const hitl = await this.requestHitl(
           {
             id: createId('hitl'),
-            sessionId,
+            sessionId: run.sessionId,
             kind: 'takeover',
             tool,
             tabId: targetTabId,
@@ -2448,7 +2407,7 @@ export class AgentOrchestrator {
             { countSkipError: true },
           );
         }
-        this.lastSnapshots.delete(targetTabId);
+        run.lastSnapshots.delete(targetTabId);
         const takeoverResult = {
           ok: true,
           takeoverCompleted: true,
@@ -2478,7 +2437,7 @@ export class AgentOrchestrator {
         const hitl = await this.requestHitl(
           {
             id: createId('hitl'),
-            sessionId,
+            sessionId: run.sessionId,
             kind: 'confirm',
             tool,
             tabId: targetTabId,
@@ -2497,50 +2456,52 @@ export class AgentOrchestrator {
         }
       }
 
-      // INV-005: TOCTOU re-verify immediately prior to dispatch against live DOM
-      const needsLiveReverify =
-        !fetchedBaselineThisCall || classification.level === 'confirm';
-      if (needsLiveReverify) {
-        const liveSnapshot = await driver.readPage(targetTabId);
-        this.lastSnapshots.set(targetTabId, liveSnapshot);
+      // INV-005: Always re-read live DOM metadata and run TOCTOU verification
+      // immediately prior to ANY mutating DOM dispatch (including allow-level).
+      const liveSnapshot = await driver.readPage(targetTabId);
+      run.lastSnapshots.set(targetTabId, liveSnapshot);
 
-        const liveTargetMissing =
-          ref !== undefined &&
-          !liveSnapshot.elements.some((e) => e.ref === ref);
+      const liveTargetMissing =
+        ref !== undefined && !liveSnapshot.elements.some((e) => e.ref === ref);
 
-        const liveMeta = liveTargetMissing
-          ? null
-          : buildLiveTargetMetadata(
-              liveSnapshot,
-              ref,
-              tool,
-              args,
-              liveSnapshot.url || currentUrl,
-            );
-
-        const toctou = verifyActionTarget(
-          classification.snapshot,
-          liveMeta,
-          requestCtx,
-        );
-        if (!toctou.ok) {
-          this.emit({
-            type: 'toctou_abort',
-            sessionId,
+      const liveMeta = liveTargetMissing
+        ? null
+        : buildLiveTargetMetadata(
+            liveSnapshot,
+            ref,
             tool,
-            ref: ref ?? 'document',
-            reason: toctou.reason,
-            changes: toctou.changes,
-          });
-          return makeErrorOutcome('TARGET_CHANGED', toctou.reason, {
-            abortReason: 'TARGET_CHANGED',
-          });
-        }
+            args,
+            liveSnapshot.url || currentUrl,
+          );
+
+      const toctou = verifyActionTarget(
+        classification.snapshot,
+        liveMeta,
+        requestCtx,
+      );
+      if (!toctou.ok) {
+        this.emit({
+          type: 'toctou_abort',
+          sessionId: run.sessionId,
+          tool,
+          ref: ref ?? 'document',
+          reason: toctou.reason,
+          changes: toctou.changes,
+        });
+        return makeErrorOutcome('TARGET_CHANGED', toctou.reason, {
+          abortReason: 'TARGET_CHANGED',
+        });
       }
 
       const command = buildActuatorCommand(tool, args);
       const rawReceipt = await driver.actuate(targetTabId, command);
-      this.lastSnapshots.delete(targetTabId);
+      run.lastSnapshots.delete(targetTabId);
+      if (rawReceipt.dialogEvents && rawReceipt.dialogEvents.length > 0) {
+        rawReceipt.dialogEvents = rawReceipt.dialogEvents.map((ev) => ({
+          ...ev,
+          message: scrubDialogMessage(ev.message),
+        }));
+      }
       const cleanReceipt = redactReceipt(rawReceipt);
 
       const ok = cleanReceipt.dispatched && !cleanReceipt.errorCode;

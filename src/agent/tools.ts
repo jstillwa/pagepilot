@@ -2,29 +2,23 @@ import {
   type AgentMode,
   COMPILED_TOOLS,
   type CompiledToolName,
-  MUTATING_TOOLS,
   READ_ONLY_TOOLS,
 } from '../driver/types';
 import type { LlmToolDefinition } from '../llm/types';
 
 export interface CompiledToolDefinition extends LlmToolDefinition {
   readonly name: CompiledToolName;
-  readonly mode: AgentMode;
-  readonly mutating: boolean;
 }
 
 const FRAME_REF_RE = /^f\d+_e\d+$/;
 const MAX_UPLOAD_FILES = 20;
 
 const READ_ONLY_SET: ReadonlySet<string> = new Set(READ_ONLY_TOOLS);
-const MUTATING_SET: ReadonlySet<string> = new Set(MUTATING_TOOLS);
 const COMPILED_SET: ReadonlySet<string> = new Set(COMPILED_TOOLS);
 
 const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
   {
     name: 'read_page',
-    mode: 'read',
-    mutating: false,
     description:
       'Extract a structured ARIA/DOM snapshot of interactive elements, forms, scroll containers, and dialogs from the active attached tab.',
     parameters: {
@@ -47,8 +41,6 @@ const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
   },
   {
     name: 'scroll',
-    mode: 'read',
-    mutating: false,
     description:
       'Scroll the page or a specific scrollable container element in the active attached tab.',
     parameters: {
@@ -85,8 +77,6 @@ const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
   },
   {
     name: 'capture_view',
-    mode: 'read',
-    mutating: false,
     description:
       'Capture a redaction-masked viewport screenshot of the active attached tab for visual inspection.',
     parameters: {
@@ -114,8 +104,6 @@ const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
   },
   {
     name: 'ask_user',
-    mode: 'read',
-    mutating: false,
     description:
       'Pause and ask the user for clarification, confirmation, or manual takeover when blocked or uncertain.',
     parameters: {
@@ -135,8 +123,6 @@ const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
   },
   {
     name: 'click',
-    mode: 'act',
-    mutating: true,
     description:
       'Click an interactive element identified by its frame-scoped ref (e.g. "f0_e12"). Requires Act mode.',
     parameters: {
@@ -166,8 +152,6 @@ const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
   },
   {
     name: 'type_text',
-    mode: 'act',
-    mutating: true,
     description:
       'Type text into an input, textarea, or contenteditable element identified by its ref. Requires Act mode.',
     parameters: {
@@ -199,8 +183,6 @@ const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
   },
   {
     name: 'select_option',
-    mode: 'act',
-    mutating: true,
     description:
       'Select one or more options in a <select> element by value or visible label. Requires Act mode.',
     parameters: {
@@ -233,8 +215,6 @@ const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
   },
   {
     name: 'press_key',
-    mode: 'act',
-    mutating: true,
     description:
       'Dispatch a keyboard key press on the focused element or a specified ref. Requires Act mode.',
     parameters: {
@@ -272,8 +252,6 @@ const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
   },
   {
     name: 'upload_file',
-    mode: 'act',
-    mutating: true,
     description:
       'Attach user-provided file payloads to an <input type="file"> element. Requires Act mode and explicit user confirmation.',
     parameters: {
@@ -310,8 +288,6 @@ const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
   },
   {
     name: 'navigate',
-    mode: 'act',
-    mutating: true,
     description:
       'Navigate an attached tab to an http(s) URL allowed by domain policy. Requires Act mode.',
     parameters: {
@@ -337,8 +313,6 @@ const TOOL_DEFINITIONS: readonly CompiledToolDefinition[] = [
   },
   {
     name: 'manage_tabs',
-    mode: 'act',
-    mutating: true,
     description:
       'Create, activate, close, or list explicitly attached agent session tabs. Requires Act mode.',
     parameters: {
@@ -377,10 +351,6 @@ export const COMPILED_TOOL_REGISTRY: Readonly<
 
 export function isCompiledToolName(name: string): name is CompiledToolName {
   return COMPILED_SET.has(name);
-}
-
-export function isMutatingToolName(name: CompiledToolName): boolean {
-  return MUTATING_SET.has(name);
 }
 
 export function isToolAllowedInMode(

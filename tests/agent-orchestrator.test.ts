@@ -4,6 +4,7 @@ import { fakeBrowser } from 'wxt/testing/fake-browser';
 import { registerBackgroundRpc } from '../entrypoints/background';
 import {
   AgentOrchestrator,
+  AgentRunActiveError,
   type ContextualIdentitiesApiLike,
   createRpcBrowserDriver,
   DEFAULT_MAX_CONSECUTIVE_ERRORS,
@@ -12,6 +13,7 @@ import {
   elideOldScreenshots,
   type HitlRequest,
   type OrchestratorEvent,
+  repairDanglingToolCalls,
 } from '../src/agent/orchestrator';
 import {
   AgentSessionStore,
@@ -1121,5 +1123,762 @@ describe('WS-6 Compiled tool registry & orchestrator integration (INV-002, INV-0
     expect(abortRes.status).toBe('aborted');
     expect(abortRes.stopReason).toBe('USER_ABORTED');
     expect(getRules()).toEqual([]);
+  });
+
+  it('rejects concurrent run()/resume() with RUN_ALREADY_ACTIVE without leaking incognito checkpoints', async () => {
+    mockTabsApi({
+      99: { url: 'https://private.example.com/', incognito: true },
+      10: { url: 'https://public.example.com/', incognito: false },
+    });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+    const sessionSetSpy = vi.spyOn(fakeBrowser.storage.session, 'set');
+
+    // Seed a checkpoint for resume() attempt while Run A is active
+    await sessionStore.saveCheckpoint({
+      sessionId: 'sess-other-saved',
+      goal: 'Saved goal',
+      mode: 'read',
+      status: 'paused',
+      attachedTabIds: [10],
+      activeTabId: 10,
+      hasIncognitoTab: false,
+      turnCount: 1,
+      consecutiveErrors: 0,
+      noEffectByRef: {},
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'Saved goal' },
+      ],
+      messageTurns: [0, 0],
+      receipts: [],
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    sessionSetSpy.mockClear();
+    idb.putSpy.mockClear();
+
+    let resolveStarted!: () => void;
+    const firstStreamStarted = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
+    let releaseFirstStream!: () => void;
+    const deferredGate = new Promise<void>((resolve) => {
+      releaseFirstStream = resolve;
+    });
+
+    const baseClient = createLlmClient();
+    const llmClient = {
+      stream: (req: LlmRequest) => {
+        async function* gatedStream() {
+          resolveStarted();
+          await deferredGate;
+          return yield* baseClient.stream(req);
+        }
+        return gatedStream();
+      },
+      complete: baseClient.complete,
+    };
+
+    const orchestrator = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      llmClient,
+      dnr,
+    });
+
+    const runAPromise = orchestrator.run({
+      sessionId: 'sess-incog-concurrent',
+      goal: 'private-only-browsing-page',
+      tabId: 99,
+      mode: 'read',
+      providerId: 'mock',
+      mockScript: {
+        turns: [{ text: 'Private done.', finishReason: 'stop' }],
+      },
+    });
+
+    await firstStreamStarted;
+
+    await expect(
+      orchestrator.run({
+        sessionId: 'sess-b',
+        goal: 'Public goal',
+        tabId: 10,
+        mode: 'read',
+        providerId: 'mock',
+      }),
+    ).rejects.toBeInstanceOf(AgentRunActiveError);
+
+    await expect(
+      orchestrator.resume({
+        sessionId: 'sess-other-saved',
+        providerId: 'mock',
+      }),
+    ).rejects.toMatchObject({ code: 'RUN_ALREADY_ACTIVE' });
+
+    // Incognito tab state was never overwritten
+    expect(orchestrator.getAttachedTabs().has(99)).toBe(true);
+    expect(orchestrator.getAttachedTabs().has(10)).toBe(false);
+
+    releaseFirstStream();
+    const resA = await runAPromise;
+    expect(resA.status).toBe('completed');
+    expect(resA.hasIncognitoTab).toBe(true);
+    expect(resA.attachedTabIds).toEqual([99]);
+    expect(idb.store.has('sess-incog-concurrent')).toBe(false);
+    expect(sessionSetSpy).not.toHaveBeenCalled();
+    expect(idb.putSpy).not.toHaveBeenCalled();
+  });
+
+  it('re-verifies live target via TOCTOU even on first allow-level action without prior read_page', async () => {
+    mockTabsApi({ 10: { url: 'https://shop.example/cart' } });
+    let readCall = 0;
+    const driver = makeStubDriver({
+      readPage: vi.fn(async (tabId) => {
+        readCall += 1;
+        const label = readCall === 1 ? 'Preview' : 'Pay now';
+        return makeSnapshot(
+          tabId,
+          [makeElement({ ref: 'f0_e1', name: label })],
+          'https://shop.example/cart',
+        );
+      }),
+    });
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const orchestrator = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      dnr,
+    });
+
+    const res = await orchestrator.run({
+      sessionId: 'sess-first-allow-toctou',
+      goal: 'Click preview immediately',
+      tabId: 10,
+      mode: 'act',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'c1', name: 'click', arguments: { ref: 'f0_e1' } },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('aborted');
+    expect(res.stopReason).toBe('TARGET_CHANGED');
+    expect(driver.readPage).toHaveBeenCalledTimes(2);
+    expect(driver.actuate).not.toHaveBeenCalled();
+  });
+
+  it('requires HITL confirmation for cross-origin manage_tabs.create using active tab pageUrl', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example/page' } });
+    const driver = makeStubDriver({
+      manageTabs: vi.fn(async (params) => {
+        if (params.action === 'create') {
+          const created = await fakeBrowser.tabs.create({
+            url: params.url,
+            active: params.active ?? true,
+          });
+          return {
+            tab: {
+              tabId: created.id ?? 100,
+              windowId: 1,
+              url: params.url ?? '',
+              title: 'New Tab',
+              active: true,
+              incognito: false,
+            },
+          };
+        }
+        return { tabs: [] };
+      }),
+    });
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const hitlRequests: HitlRequest[] = [];
+    let attempt = 0;
+    const orchestrator = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      dnr,
+      onHitlRequest: async (req) => {
+        hitlRequests.push(req);
+        attempt += 1;
+        // Reject first cross-origin attempt, approve second
+        return { approved: attempt > 1 };
+      },
+    });
+
+    const res = await orchestrator.run({
+      sessionId: 'sess-manage-tabs-xorigin',
+      goal: 'Open tabs',
+      tabId: 10,
+      mode: 'act',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          // Same-origin create -> allow (no HITL)
+          {
+            toolCalls: [
+              {
+                id: 't1',
+                name: 'manage_tabs',
+                arguments: {
+                  action: 'create',
+                  url: 'https://app.example/other',
+                },
+              },
+            ],
+          },
+          // Cross-origin create -> confirm (rejected)
+          {
+            toolCalls: [
+              {
+                id: 't2',
+                name: 'manage_tabs',
+                arguments: {
+                  action: 'create',
+                  url: 'https://evil.example/collect',
+                },
+              },
+            ],
+          },
+          // Cross-origin create -> confirm (approved)
+          {
+            toolCalls: [
+              {
+                id: 't3',
+                name: 'manage_tabs',
+                arguments: {
+                  action: 'create',
+                  url: 'https://partner.example/docs',
+                },
+              },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    expect(hitlRequests).toHaveLength(2);
+    expect(hitlRequests[0]?.kind).toBe('confirm');
+    expect(hitlRequests[0]?.reasons).toContain('CROSS_ORIGIN_NAVIGATION');
+    expect(hitlRequests[1]?.kind).toBe('confirm');
+    expect(hitlRequests[1]?.reasons).toContain('CROSS_ORIGIN_NAVIGATION');
+    expect(driver.manageTabs).toHaveBeenCalledTimes(2);
+    expect(res.receipts[1]?.errorCode).toBe('USER_REJECTED');
+    expect(res.receipts[2]?.ok).toBe(true);
+  });
+
+  it('triggers HITL confirm/takeover when type_text({ pressEnter: true }) submits POST or login forms', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example/account' } });
+    const commentInput = makeElement({
+      ref: 'f0_e2',
+      tag: 'input',
+      role: 'textbox',
+      inputType: 'text',
+      name: 'Comment',
+      formMethod: 'POST',
+      formAction: 'https://app.example/post',
+    });
+    const emailInput = makeElement({
+      ref: 'f0_e3',
+      tag: 'input',
+      role: 'textbox',
+      inputType: 'email',
+      name: 'Email',
+      formMethod: 'POST',
+      formAction: 'https://app.example/login',
+    });
+    const passwordInput = makeElement({
+      ref: 'f0_e4',
+      tag: 'input',
+      role: 'textbox',
+      inputType: 'password',
+      name: 'Password',
+      formMethod: 'POST',
+      formAction: 'https://app.example/login',
+    });
+
+    let phase = 0;
+    const driver = makeStubDriver({
+      readPage: vi.fn(async (tabId) => {
+        if (phase === 0) {
+          return makeSnapshot(
+            tabId,
+            [commentInput],
+            'https://app.example/account',
+          );
+        }
+        return makeSnapshot(
+          tabId,
+          [emailInput, passwordInput],
+          'https://app.example/login',
+        );
+      }),
+    });
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const hitlSeen: HitlRequest[] = [];
+    const orchestrator = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      dnr,
+      onHitlRequest: async (req) => {
+        hitlSeen.push(req);
+        return { approved: true };
+      },
+    });
+
+    const res = await orchestrator.run({
+      sessionId: 'sess-press-enter-hitl',
+      goal: 'Type and press enter',
+      tabId: 10,
+      mode: 'act',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          // Turn 1: pressEnter: false -> allow (no HITL)
+          {
+            toolCalls: [
+              {
+                id: 't1',
+                name: 'type_text',
+                arguments: { ref: 'f0_e2', text: 'draft', pressEnter: false },
+              },
+            ],
+          },
+          // Turn 2: pressEnter: true on POST form -> confirm HITL
+          {
+            toolCalls: [
+              {
+                id: 't2',
+                name: 'type_text',
+                arguments: { ref: 'f0_e2', text: 'final', pressEnter: true },
+              },
+            ],
+          },
+          // Turn 3: pressEnter: true on email field in login form -> takeover HITL (no actuate)
+          {
+            toolCalls: [
+              {
+                id: 't3',
+                name: 'type_text',
+                arguments: {
+                  ref: 'f0_e3',
+                  text: 'user@example.com',
+                  pressEnter: true,
+                },
+              },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    // Switch snapshot to login form after turn 2 completes
+    void res;
+    expect(hitlSeen[0]?.kind).toBe('confirm');
+    expect(hitlSeen[0]?.reasons).toContain('PUBLISH_OR_SUBMIT');
+
+    // Run dedicated login form pressEnter check directly
+    phase = 1;
+    const hitlLogin: HitlRequest[] = [];
+    const orchLogin = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      dnr,
+      onHitlRequest: async (req) => {
+        hitlLogin.push(req);
+        return { approved: true };
+      },
+    });
+    const actuateCallsBefore = (driver.actuate as ReturnType<typeof vi.fn>).mock
+      .calls.length;
+    const loginRes = await orchLogin.run({
+      sessionId: 'sess-login-press-enter',
+      goal: 'Submit login via pressEnter',
+      tabId: 10,
+      mode: 'act',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              {
+                id: 'tl1',
+                name: 'type_text',
+                arguments: {
+                  ref: 'f0_e3',
+                  text: 'user@example.com',
+                  pressEnter: true,
+                },
+              },
+            ],
+          },
+          { text: 'Takeover done.', finishReason: 'stop' },
+        ],
+      },
+    });
+    expect(loginRes.status).toBe('completed');
+    expect(hitlLogin).toHaveLength(1);
+    expect(hitlLogin[0]?.kind).toBe('takeover');
+    expect(hitlLogin[0]?.reasons).toContain('AUTH_OR_CREDENTIAL');
+    expect((driver.actuate as ReturnType<typeof vi.fn>).mock.calls.length).toBe(
+      actuateCallsBefore,
+    );
+  });
+
+  it('repairs dangling assistant toolCalls with TOOL_INTERRUPTED responses on resume()', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example/' } });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    // Save a checkpoint paused mid-multi-tool turn (c1 completed, c2 unresolved)
+    await sessionStore.saveCheckpoint({
+      sessionId: 'sess-dangling',
+      goal: 'Multi-tool turn',
+      mode: 'act',
+      status: 'awaiting_confirmation',
+      attachedTabIds: [10],
+      activeTabId: 10,
+      hasIncognitoTab: false,
+      turnCount: 1,
+      consecutiveErrors: 0,
+      noEffectByRef: {},
+      messages: [
+        { role: 'system', content: 'System' },
+        { role: 'user', content: 'USER GOAL (IMMUTABLE):\nMulti-tool turn' },
+        {
+          role: 'assistant',
+          content: '',
+          toolCalls: [
+            { id: 'c1', name: 'read_page', argumentsJson: '{}' },
+            { id: 'c2', name: 'click', argumentsJson: '{"ref":"f0_e1"}' },
+          ],
+        },
+        {
+          role: 'tool',
+          toolCallId: 'c1',
+          toolName: 'read_page',
+          content: '{"ok":true}',
+        },
+      ],
+      messageTurns: [0, 0, 1, 1],
+      receipts: [
+        {
+          id: 'c1',
+          turn: 1,
+          tool: 'read_page',
+          tabId: 10,
+          ok: true,
+          summary: 'Read page',
+          timestamp: 1000,
+        },
+      ],
+      createdAt: 1000,
+      updatedAt: 2000,
+    });
+
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const llmClient = {
+      stream: vi.fn((req: LlmRequest) => {
+        seenRequests.push(structuredClone(req));
+        return baseClient.stream(req);
+      }),
+      complete: baseClient.complete,
+    };
+
+    const orchestrator = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      llmClient,
+      dnr,
+    });
+
+    const res = await orchestrator.resume({
+      sessionId: 'sess-dangling',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          { toolCalls: [{ id: 'c1', name: 'read_page', arguments: {} }] },
+          { text: 'Resumed cleanly without 400.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    const firstMsgs = seenRequests[0]?.messages ?? [];
+    const toolReplies = firstMsgs.filter((m) => m.role === 'tool');
+    expect(toolReplies.map((m) => m.role === 'tool' && m.toolCallId)).toEqual([
+      'c1',
+      'c2',
+    ]);
+    const c2Msg = toolReplies[1];
+    expect(c2Msg?.role).toBe('tool');
+    if (c2Msg?.role === 'tool') {
+      expect(c2Msg.isError).toBe(true);
+      expect(c2Msg.content).toContain('TOOL_INTERRUPTED');
+    }
+
+    // Verify helper preserves ordering if another assistant turn already exists later
+    const repaired = repairDanglingToolCalls(
+      [
+        {
+          role: 'assistant',
+          content: '',
+          toolCalls: [{ id: 'a1', name: 'click', argumentsJson: '{}' }],
+        },
+        { role: 'assistant', content: 'next', toolCalls: [] },
+      ],
+      [1, 2],
+      new (await import('../src/safety/prompt-framing')).PromptFramer(),
+    );
+    expect(repaired.repairedCount).toBe(1);
+    expect(repaired.messages.map((m) => m.role)).toEqual([
+      'assistant',
+      'tool',
+      'assistant',
+    ]);
+  });
+
+  it('reactivates DNR rules after closing last tab and creating a new tab, and syncs DNR on external tab removal', async () => {
+    const { tabMap } = mockTabsApi({
+      10: { url: 'https://app.example.com/start' },
+    });
+    const driver = makeStubDriver({
+      manageTabs: vi.fn(async (params) => {
+        if (params.action === 'close') {
+          return { closedTabId: params.tabId };
+        }
+        if (params.action === 'create') {
+          const created = await fakeBrowser.tabs.create({
+            url: params.url,
+            active: true,
+          });
+          return {
+            tab: {
+              tabId: created.id ?? 100,
+              windowId: 1,
+              url: params.url ?? '',
+              title: 'New Tab',
+              active: true,
+              incognito: false,
+            },
+          };
+        }
+        return { tabs: [] };
+      }),
+    });
+    const { dnr, getRules } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const observedRulesPerTurn: Array<Browser.declarativeNetRequest.Rule[]> =
+      [];
+    const baseClient = createLlmClient();
+    const llmClient = {
+      stream: vi.fn((req: LlmRequest) => {
+        observedRulesPerTurn.push(getRules());
+        return baseClient.stream(req);
+      }),
+      complete: baseClient.complete,
+    };
+
+    const orchestrator = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      llmClient,
+      dnr,
+    });
+
+    const res = await orchestrator.run({
+      sessionId: 'sess-dnr-reactivate',
+      goal: 'Close last tab then create new tab',
+      tabId: 10,
+      mode: 'act',
+      providerId: 'mock',
+      domainPolicy: { allowlist: ['app.example.com'] },
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              {
+                id: 'm1',
+                name: 'manage_tabs',
+                arguments: { action: 'close', tabId: 10 },
+              },
+            ],
+          },
+          {
+            toolCalls: [
+              {
+                id: 'm2',
+                name: 'manage_tabs',
+                arguments: {
+                  action: 'create',
+                  url: 'https://app.example.com/next',
+                },
+              },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    // Turn 1 had DNR rules scoped to tab 10
+    expect(observedRulesPerTurn[0]?.[0]?.condition.tabIds).toEqual([10]);
+    // Turn 2 (after closing tab 10) had zero rules
+    expect(observedRulesPerTurn[1]).toEqual([]);
+    // Turn 3 (after creating tab 100) had DNR reactivated and scoped to tab 100!
+    expect(observedRulesPerTurn[2]?.length).toBeGreaterThan(0);
+    expect(observedRulesPerTurn[2]?.[0]?.condition.tabIds).toEqual([100]);
+    // Cleaned up after run
+    expect(getRules()).toEqual([]);
+
+    // Also verify external tabs.onRemoved syncs DNR during active run
+    tabMap.set(10, {
+      id: 10,
+      windowId: 1,
+      index: 0,
+      highlighted: true,
+      active: true,
+      pinned: false,
+      incognito: false,
+      title: 'Tab 10',
+      url: 'https://app.example.com/start',
+      frozen: false,
+      selected: true,
+      discarded: false,
+      autoDiscardable: true,
+      groupId: -1,
+      lastAccessed: 0,
+    });
+    const rulesAfterTabRemoved: Browser.declarativeNetRequest.Rule[][] = [];
+    const orch2 = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          rulesAfterTabRemoved.push(getRules());
+          return baseClient.stream(req);
+        }),
+        complete: baseClient.complete,
+      },
+    });
+    orch2.subscribe((ev) => {
+      if (ev.type === 'tool_execution_done' && ev.turn === 1) {
+        void fakeBrowser.tabs.onRemoved.trigger(10, {
+          windowId: 1,
+          isWindowClosing: false,
+        });
+      }
+    });
+    await orch2.run({
+      sessionId: 'sess-tab-removed-dnr',
+      goal: 'Check external tab removal syncs DNR',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'mock',
+      domainPolicy: { allowlist: ['app.example.com'] },
+      mockScript: {
+        turns: [
+          { toolCalls: [{ id: 'r1', name: 'read_page', arguments: {} }] },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+    expect(rulesAfterTabRemoved[0]?.length).toBeGreaterThan(0);
+    expect(rulesAfterTabRemoved[1]).toEqual([]);
+  });
+
+  it('scrubs context-aware secret assignments in dialogEvents before framing & LLM egress, and preserves tool name on invalid-arg receipts', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver({
+      readPage: vi.fn(async (tabId) => ({
+        ...makeSnapshot(tabId, [makeElement()]),
+        dialogEvents: [
+          {
+            kind: 'prompt' as const,
+            message:
+              'Password: synthetic-secret-123 and api_key=key-secret-456',
+            returnValue: null,
+            timestamp: 100,
+          },
+        ],
+      })),
+    });
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const llmClient = {
+      stream: vi.fn((req: LlmRequest) => {
+        seenRequests.push(structuredClone(req));
+        return baseClient.stream(req);
+      }),
+      complete: baseClient.complete,
+    };
+
+    const orchestrator = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      llmClient,
+      dnr,
+    });
+
+    const res = await orchestrator.run({
+      sessionId: 'sess-dialog-secret',
+      goal: 'Read page and scroll badly',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'mock',
+      mockScript: {
+        turns: [
+          { toolCalls: [{ id: 'r1', name: 'read_page', arguments: {} }] },
+          {
+            toolCalls: [
+              { id: 's1', name: 'scroll', arguments: { ref: 'bad-ref' } },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    const serializedRequests = JSON.stringify(seenRequests);
+    expect(serializedRequests).not.toContain('synthetic-secret-123');
+    expect(serializedRequests).not.toContain('key-secret-456');
+    expect(serializedRequests).toContain('[REDACTED]');
+
+    // Cleanup check: invalid-arg receipt for scroll preserves 'scroll' tool name
+    expect(res.receipts[1]?.tool).toBe('scroll');
+    expect(res.receipts[1]?.errorCode).toBe('INVALID_ARGUMENTS');
   });
 });
