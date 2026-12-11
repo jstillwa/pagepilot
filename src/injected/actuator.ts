@@ -89,11 +89,11 @@ export function actuateInFrame(command: ActuatorCommand): ActionReceipt {
   };
 
   const readElementName = (el: Element): string => {
+    if (isSensitiveEl(el)) {
+      return '';
+    }
     const aria = el.getAttribute('aria-label');
     if (aria?.trim()) return aria.trim().slice(0, 160);
-    if (isSensitiveEl(el)) {
-      return (el.getAttribute('placeholder') || '').slice(0, 160);
-    }
     const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
     if (text) return text.slice(0, 160);
     if (el.tagName.toLowerCase() === 'input') {

@@ -166,6 +166,31 @@ describe('Resilient DOM actuator (src/injected/actuator.ts)', () => {
     expect(JSON.stringify(taReceipt)).not.toContain('updated-api-key-secret');
   });
 
+  it('never leaks sensitive aria-label into outlineDiff on password inputs (INV-007)', () => {
+    document.body.innerHTML = `
+      <input id="labelled-pwd" type="password" aria-label="Password secret-123" placeholder="secret-placeholder-456" />
+    `;
+    const snap = distillFrame({ frameId: 0 });
+    expect(snap.skipped).toBe(false);
+    if (snap.skipped) return;
+    const ref = snap.elements[0]?.ref as string;
+
+    const receipt = actuateInFrame({
+      kind: 'type_text',
+      ref,
+      text: 'typed-secret-789',
+    });
+    expect(receipt.postcondition).toBe('met');
+    expect(receipt.readbackValue).toBe('[REDACTED]');
+    expect(receipt.readbackText).toBeUndefined();
+    expect(receipt.outlineDiff?.beforeName).toBe('');
+    expect(receipt.outlineDiff?.afterName).toBe('');
+    const serialized = JSON.stringify(receipt);
+    expect(serialized).not.toContain('secret-123');
+    expect(serialized).not.toContain('secret-placeholder-456');
+    expect(serialized).not.toContain('typed-secret-789');
+  });
+
   it('actuates contenteditable rich-text editors with beforeinput + input + readback', () => {
     document.body.innerHTML = `<div id="editor" contenteditable="true" role="textbox" aria-label="Comment">Draft</div>`;
     const editor = document.getElementById('editor') as HTMLElement;

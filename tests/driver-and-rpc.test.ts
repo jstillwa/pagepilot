@@ -483,6 +483,55 @@ describe('ZeroCdpDriver & background RPC router (INV-001, INV-002, INV-003)', ()
       /Screenshot aborted|Cannot access page DOM/,
     );
     expect(captureSpy).not.toHaveBeenCalled();
+
+    // 4. webNavigation.getAllFrames failure fails closed (screenshot-mask-incomplete)
+    vi.spyOn(fakeBrowser.webNavigation, 'getAllFrames').mockImplementation(
+      (async () => {
+        throw new Error('getAllFrames unavailable');
+      }) as unknown as typeof fakeBrowser.webNavigation.getAllFrames,
+    );
+    vi.spyOn(fakeBrowser.scripting, 'executeScript').mockImplementation(
+      async (injection) => {
+        if (injection.world === 'MAIN')
+          return [{ result: { installed: true } }] as never;
+        return [
+          {
+            result: {
+              skipped: false,
+              frameId: 0,
+              parentFrameId: -1,
+              url: 'https://app.example.com',
+              title: 'App',
+              origin: 'https://app.example.com',
+              viewport: {
+                width: 1280,
+                height: 800,
+                scrollX: 0,
+                scrollY: 0,
+                devicePixelRatio: 1,
+              },
+              elements: [],
+              tree: { role: 'WebArea', children: [] },
+              sensitiveRects: [],
+              iframeRects: [
+                {
+                  url: 'https://pay.example/card',
+                  rect: { x: 100, y: 200, width: 400, height: 300 },
+                },
+              ],
+              scrollContainers: [],
+              fileInputs: [],
+              skippedHiddenCount: 0,
+            },
+          },
+        ] as never;
+      },
+    );
+
+    await expect(driver.captureView(10)).rejects.toThrow(
+      /screenshot-mask-incomplete/,
+    );
+    expect(captureSpy).not.toHaveBeenCalled();
   });
 
   it('captureView masks inaccessible cross-origin iframes and aborts on mid-capture tab switch', async () => {

@@ -270,16 +270,19 @@ export class ZeroCdpDriver implements BrowserDriver {
   private async getAccessibleFrames(tab: Browser.tabs.Tab): Promise<{
     injectable: Array<{ frameId: number; parentFrameId: number; url: string }>;
     skipped: SkippedFrameInfo[];
+    frameEnumerationIncomplete: boolean;
   }> {
     const tabId = tab.id ?? -1;
     const skipped: SkippedFrameInfo[] = [];
     let rawFrames: Browser.webNavigation.GetAllFrameResultDetails[] | null =
       null;
+    let frameEnumerationFailed = false;
 
     try {
       rawFrames = await browser.webNavigation.getAllFrames({ tabId });
     } catch {
       rawFrames = null;
+      frameEnumerationFailed = true;
     }
 
     if (!rawFrames || rawFrames.length === 0) {
@@ -292,6 +295,7 @@ export class ZeroCdpDriver implements BrowserDriver {
           },
         ],
         skipped,
+        frameEnumerationIncomplete: true,
       };
     }
 
@@ -326,7 +330,11 @@ export class ZeroCdpDriver implements BrowserDriver {
       });
     }
 
-    return { injectable, skipped };
+    return {
+      injectable,
+      skipped,
+      frameEnumerationIncomplete: frameEnumerationFailed,
+    };
   }
 
   async readPage(
@@ -645,7 +653,14 @@ export class ZeroCdpDriver implements BrowserDriver {
     let devicePixelRatio = options?.devicePixelRatio;
 
     if (!sensitiveRects || devicePixelRatio === undefined) {
-      const { injectable, skipped } = await this.getAccessibleFrames(tab);
+      const { injectable, skipped, frameEnumerationIncomplete } =
+        await this.getAccessibleFrames(tab);
+
+      if (frameEnumerationIncomplete) {
+        throw new Error(
+          'Screenshot aborted (screenshot-mask-incomplete): webNavigation.getAllFrames failed or returned no frames.',
+        );
+      }
 
       const settled = await Promise.allSettled(
         injectable.map(async (frame) => {
