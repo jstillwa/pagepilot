@@ -1,6 +1,8 @@
+import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type {
   HitlDecision,
+  HitlKind,
   HitlRequest,
 } from '../../../src/agent/orchestrator';
 import type { ActionRiskReason } from '../../../src/safety/action-classifier';
@@ -26,13 +28,61 @@ const RISK_REASON_LABELS: Readonly<Record<ActionRiskReason, string>> = {
   CROSS_ORIGIN_NAVIGATION: 'Cross-origin navigation',
 };
 
-function getResolutionLabel(
-  kind: HitlRequest['kind'],
-  approved: boolean,
-): string {
-  if (kind === 'takeover') return approved ? 'Completed' : 'Cancelled';
-  if (kind === 'ask_user') return approved ? 'Replied' : 'Dismissed';
-  return approved ? 'Approved' : 'Rejected';
+interface HitlKindMeta {
+  readonly cardClass: string;
+  readonly title: string;
+  readonly approvedLabel: string;
+  readonly rejectedLabel: string;
+  readonly rejectButtonLabel: string;
+  readonly rejectReason: string;
+  readonly approveButtonLabel?: string;
+}
+
+const HITL_KIND_META: Readonly<Record<HitlKind, HitlKindMeta>> = {
+  confirm: {
+    cardClass: 'hitl-card hitl-confirm',
+    title: 'Action Confirmation Required',
+    approvedLabel: 'Approved',
+    rejectedLabel: 'Rejected',
+    rejectButtonLabel: 'Reject',
+    rejectReason: 'User rejected action.',
+  },
+  takeover: {
+    cardClass: 'hitl-card hitl-takeover',
+    title: 'Human Takeover Required',
+    approvedLabel: 'Completed',
+    rejectedLabel: 'Cancelled',
+    rejectButtonLabel: 'Cancel',
+    rejectReason: 'User cancelled takeover.',
+    approveButtonLabel: 'I Completed This Step',
+  },
+  ask_user: {
+    cardClass: 'hitl-card hitl-ask',
+    title: 'Agent Question',
+    approvedLabel: 'Replied',
+    rejectedLabel: 'Dismissed',
+    rejectButtonLabel: 'Dismiss',
+    rejectReason: 'User dismissed prompt.',
+    approveButtonLabel: 'Send Reply',
+  },
+};
+
+function renderResolutionNote(
+  kind: HitlKind,
+  resolution: HitlDecision,
+): ComponentChildren {
+  if (
+    resolution.userResponse !== undefined ||
+    (kind === 'ask_user' && resolution.approved)
+  ) {
+    return <p className="hitl-resolved-reply">Reply submitted</p>;
+  }
+  if (resolution.reason) {
+    return (
+      <p className="hitl-resolved-reply">{redactText(resolution.reason)}</p>
+    );
+  }
+  return null;
 }
 
 export function HitlCard({ request, resolution, onResolve }: HitlCardProps) {
@@ -46,21 +96,10 @@ export function HitlCard({ request, resolution, onResolve }: HitlCardProps) {
     }
   }, [isResolved]);
 
+  const meta = HITL_KIND_META[request.kind];
   const isTakeover = request.kind === 'takeover';
   const isAskUser = request.kind === 'ask_user';
   const isDestructive = request.reasons.includes('DESTRUCTIVE_ACTION');
-
-  const cardClass = isTakeover
-    ? 'hitl-card hitl-takeover'
-    : isAskUser
-      ? 'hitl-card hitl-ask'
-      : 'hitl-card hitl-confirm';
-
-  const title = isTakeover
-    ? 'Human Takeover Required'
-    : isAskUser
-      ? 'Agent Question'
-      : 'Action Confirmation Required';
 
   const titleId = `hitl-title-${request.id}`;
   const summaryId = `hitl-summary-${request.id}`;
@@ -74,28 +113,32 @@ export function HitlCard({ request, resolution, onResolve }: HitlCardProps) {
   const safeSummary = redactText(request.summary);
   const safePrompt = request.prompt ? redactText(request.prompt) : '';
 
-  const approveButtonLabel = isTakeover
-    ? 'I Completed This Step'
-    : isDestructive
-      ? 'Confirm Destructive Action'
-      : 'Approve Action';
+  const approveButtonLabel =
+    meta.approveButtonLabel ??
+    (isDestructive ? 'Confirm Destructive Action' : 'Approve Action');
   const approveButtonClass = isDestructive
     ? 'btn btn-danger'
     : 'btn btn-caution';
 
+  const dialogA11yProps = isResolved
+    ? {}
+    : {
+        role: 'alertdialog' as const,
+        'aria-modal': 'false' as const,
+        'aria-live': 'assertive' as const,
+      };
+
   return (
     <section
-      role="alertdialog"
-      aria-modal="false"
+      {...dialogA11yProps}
       aria-labelledby={titleId}
       aria-describedby={summaryId}
-      aria-live="assertive"
-      className={cardClass}
+      className={meta.cardClass}
       data-testid={`hitl-card-${request.kind}`}
     >
       <header className="hitl-header">
         <h3 ref={titleRef} id={titleId} className="hitl-title" tabIndex={-1}>
-          {title}
+          {meta.title}
         </h3>
         <span className="badge badge-neutral">{request.tool}</span>
         {isResolved ? (
@@ -103,7 +146,7 @@ export function HitlCard({ request, resolution, onResolve }: HitlCardProps) {
             className={`badge ${resolution.approved ? 'badge-ok' : 'badge-danger'}`}
             data-testid="hitl-resolution-badge"
           >
-            {getResolutionLabel(request.kind, resolution.approved)}
+            {resolution.approved ? meta.approvedLabel : meta.rejectedLabel}
           </span>
         ) : null}
       </header>
@@ -199,9 +242,7 @@ export function HitlCard({ request, resolution, onResolve }: HitlCardProps) {
                 }
                 placeholder="Type your response..."
                 value={replyText}
-                onInput={(e) =>
-                  setReplyText((e.target as HTMLInputElement).value)
-                }
+                onInput={(e) => setReplyText(e.currentTarget.value)}
                 data-testid="hitl-ask-input"
               />
               <div className="hitl-btn-row">
@@ -211,19 +252,19 @@ export function HitlCard({ request, resolution, onResolve }: HitlCardProps) {
                   onClick={() =>
                     onResolve(request.id, {
                       approved: false,
-                      reason: 'User dismissed prompt.',
+                      reason: meta.rejectReason,
                     })
                   }
                   data-testid="hitl-reject-btn"
                 >
-                  Dismiss
+                  {meta.rejectButtonLabel}
                 </button>
                 <button
                   type="submit"
                   className="btn btn-primary"
                   data-testid="hitl-approve-btn"
                 >
-                  Send Reply
+                  {approveButtonLabel}
                 </button>
               </div>
             </form>
@@ -235,14 +276,12 @@ export function HitlCard({ request, resolution, onResolve }: HitlCardProps) {
                 onClick={() =>
                   onResolve(request.id, {
                     approved: false,
-                    reason: isTakeover
-                      ? 'User cancelled takeover.'
-                      : 'User rejected action.',
+                    reason: meta.rejectReason,
                   })
                 }
                 data-testid="hitl-reject-btn"
               >
-                {isTakeover ? 'Cancel' : 'Reject'}
+                {meta.rejectButtonLabel}
               </button>
               <button
                 type="button"
@@ -255,13 +294,9 @@ export function HitlCard({ request, resolution, onResolve }: HitlCardProps) {
             </div>
           )}
         </div>
-      ) : resolution.userResponse ? (
-        <p className="hitl-resolved-reply">
-          Reply: <span>{redactText(resolution.userResponse)}</span>
-        </p>
-      ) : resolution.reason ? (
-        <p className="hitl-resolved-reply">{redactText(resolution.reason)}</p>
-      ) : null}
+      ) : (
+        renderResolutionNote(request.kind, resolution)
+      )}
     </section>
   );
 }
