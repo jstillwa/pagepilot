@@ -1,19 +1,15 @@
 import {
-  collectTargetSecrets,
-  createOutputBudget,
-  getErrorMessage,
-  LlmError,
-  type LlmFinishReason,
-  type LlmMessage,
-  type LlmRequest,
-  type LlmResponse,
-  type LlmStreamEvent,
-  type LlmToolCall,
-  type LlmUsage,
-  openSseEventStream,
-  redactSecrets,
+  hasHeader,
+  runSseTurn,
+  throwProviderError,
   toDataUrl,
-  validateProviderUrl,
+} from '../sse-adapter';
+import type {
+  LlmFinishReason,
+  LlmMessage,
+  LlmRequest,
+  LlmResponse,
+  LlmStreamEvent,
 } from '../types';
 
 interface OpenAiChatChunk {
@@ -44,22 +40,16 @@ interface OpenAiChatChunk {
     prompt_tokens?: number;
     completion_tokens?: number;
     total_tokens?: number;
-    prompt_tokens_details?: {
-      cached_tokens?: number;
-    };
-    completion_tokens_details?: {
-      reasoning_tokens?: number;
-    };
+    prompt_tokens_details?: { cached_tokens?: number };
+    completion_tokens_details?: { reasoning_tokens?: number };
   } | null;
 }
 
-function resolveChatEndpointUrl(baseUrl: string, apiKey?: string): string {
-  const validated = validateProviderUrl(baseUrl, apiKey);
-  const normalizedPath = validated.pathname.replace(/\/+$/, '');
-  if (!normalizedPath.endsWith('/chat/completions')) {
-    validated.pathname = `${normalizedPath}/chat/completions`;
-  }
-  return validated.href;
+interface TrackedChatToolCall {
+  id: string;
+  name: string;
+  args: string;
+  started: boolean;
 }
 
 function mapChatMessages(
@@ -71,28 +61,25 @@ function mapChatMessages(
       case 'system':
         mapped.push({ role: 'system', content: msg.content });
         break;
-      case 'user': {
-        if (typeof msg.content === 'string') {
-          mapped.push({ role: 'user', content: msg.content });
-        } else {
-          mapped.push({
-            role: 'user',
-            content: msg.content.map((part) => {
-              if (part.type === 'text') {
-                return { type: 'text', text: part.text };
-              }
-              return {
-                type: 'image_url',
-                image_url: {
-                  url: toDataUrl(part),
-                  ...(part.detail ? { detail: part.detail } : {}),
-                },
-              };
-            }),
-          });
-        }
+      case 'user':
+        mapped.push({
+          role: 'user',
+          content:
+            typeof msg.content === 'string'
+              ? msg.content
+              : msg.content.map((part) =>
+                  part.type === 'text'
+                    ? { type: 'text', text: part.text }
+                    : {
+                        type: 'image_url',
+                        image_url: {
+                          url: toDataUrl(part),
+                          ...(part.detail ? { detail: part.detail } : {}),
+                        },
+                      },
+                ),
+        });
         break;
-      }
       case 'assistant': {
         const out: Record<string, unknown> = {
           role: 'assistant',
@@ -102,10 +89,7 @@ function mapChatMessages(
           out.tool_calls = msg.toolCalls.map((tc) => ({
             id: tc.id,
             type: 'function',
-            function: {
-              name: tc.name,
-              arguments: tc.argumentsJson,
-            },
+            function: { name: tc.name, arguments: tc.argumentsJson },
           }));
         }
         mapped.push(out);
@@ -139,21 +123,16 @@ function mapFinishReason(raw: string | null | undefined): LlmFinishReason {
   }
 }
 
-export async function* streamOpenAiChat(
+export function streamOpenAiChat(
   request: LlmRequest,
 ): AsyncGenerator<LlmStreamEvent, LlmResponse, void> {
-  const { target, messages, tools, temperature, maxTokens, signal } = request;
-  const provider = target.providerId ?? target.wire;
-  const secrets = collectTargetSecrets(target);
-  const budget = createOutputBudget(request.maxOutputBytes, provider);
-  const endpointUrl = resolveChatEndpointUrl(target.baseUrl, target.apiKey);
-
+  const { target, messages, tools, temperature, maxTokens } = request;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
     ...target.headers,
   };
-  if (target.apiKey && !headers.Authorization && !headers.authorization) {
+  if (target.apiKey && !hasHeader(headers, 'authorization', 'api-key')) {
     headers.Authorization = `Bearer ${target.apiKey}`;
   }
 
@@ -173,127 +152,124 @@ export async function* streamOpenAiChat(
       },
     }));
   }
-  if (temperature !== undefined) {
-    body.temperature = temperature;
-  }
-  if (maxTokens !== undefined) {
-    body.max_tokens = maxTokens;
-  }
+  if (temperature !== undefined) body.temperature = temperature;
+  if (maxTokens !== undefined) body.max_tokens = maxTokens;
 
-  let text = '';
-  let reasoning = '';
-  let finishReason: LlmFinishReason = 'unknown';
-  let usage: LlmUsage | undefined;
-
-  const toolCallsByIndex = new Map<
-    number,
-    { id: string; name: string; args: string; started: boolean }
-  >();
-
-  for await (const sseEvent of openSseEventStream({
-    url: endpointUrl,
+  return runSseTurn<OpenAiChatChunk, Map<number, TrackedChatToolCall>>({
+    request,
+    wireLabel: 'OpenAI Chat',
+    configureUrl(url) {
+      const normalizedPath = url.pathname.replace(/\/+$/, '');
+      if (!normalizedPath.endsWith('/chat/completions')) {
+        url.pathname = `${normalizedPath}/chat/completions`;
+      }
+    },
     headers,
     body,
-    target,
-    signal,
-  })) {
-    const rawData = sseEvent.data.trim();
-    if (!rawData) continue;
-    if (rawData === '[DONE]') break;
+    createState: () => new Map(),
+    *onEvent(chunk, _sseEvent, toolCallsByIndex, acc, ctx) {
+      if (chunk.error) {
+        const retryable =
+          chunk.error.type === 'server_error' ||
+          chunk.error.type === 'rate_limit_error';
+        throwProviderError(
+          chunk.error.message ?? 'Provider stream error',
+          retryable,
+          ctx.provider,
+          ctx.secrets,
+        );
+      }
 
-    let chunk: OpenAiChatChunk;
-    try {
-      chunk = JSON.parse(rawData) as OpenAiChatChunk;
-    } catch (err) {
-      const msg = redactSecrets(getErrorMessage(err), secrets);
-      throw new LlmError(
-        'STREAM_PARSE_ERROR',
-        `Invalid OpenAI Chat SSE JSON chunk: ${msg}`,
-        { retryable: false, provider },
+      if (chunk.usage) {
+        const inputTokens = chunk.usage.prompt_tokens ?? 0;
+        const outputTokens = chunk.usage.completion_tokens ?? 0;
+        yield acc.setUsage({
+          inputTokens,
+          outputTokens,
+          totalTokens: chunk.usage.total_tokens ?? inputTokens + outputTokens,
+          ...(chunk.usage.completion_tokens_details?.reasoning_tokens !==
+          undefined
+            ? {
+                reasoningTokens:
+                  chunk.usage.completion_tokens_details.reasoning_tokens,
+              }
+            : {}),
+          ...(chunk.usage.prompt_tokens_details?.cached_tokens !== undefined
+            ? {
+                cachedInputTokens:
+                  chunk.usage.prompt_tokens_details.cached_tokens,
+              }
+            : {}),
+        });
+      }
+
+      const choice = chunk.choices?.[0];
+      if (!choice) return undefined;
+      if (choice.finish_reason) {
+        acc.setFinishReason(mapFinishReason(choice.finish_reason));
+      }
+
+      const delta = choice.delta;
+      if (!delta) return undefined;
+
+      const reasoningEv = acc.pushReasoning(
+        delta.reasoning_content ?? delta.reasoning,
       );
-    }
+      if (reasoningEv) yield reasoningEv;
 
-    if (chunk.error) {
-      const errMsg = redactSecrets(
-        chunk.error.message ?? 'Provider stream error',
-        secrets,
-      );
-      const retryable =
-        chunk.error.type === 'server_error' ||
-        chunk.error.type === 'rate_limit_error';
-      throw new LlmError('PROVIDER_ERROR', errMsg, { retryable, provider });
-    }
+      const textEv = acc.pushText(delta.content);
+      if (textEv) yield textEv;
 
-    if (chunk.usage) {
-      const inputTokens = chunk.usage.prompt_tokens ?? 0;
-      const outputTokens = chunk.usage.completion_tokens ?? 0;
-      usage = {
-        inputTokens,
-        outputTokens,
-        totalTokens: chunk.usage.total_tokens ?? inputTokens + outputTokens,
-        ...(chunk.usage.completion_tokens_details?.reasoning_tokens !==
-        undefined
-          ? {
-              reasoningTokens:
-                chunk.usage.completion_tokens_details.reasoning_tokens,
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tcDelta of delta.tool_calls) {
+          const idx = tcDelta.index ?? 0;
+          let entry = toolCallsByIndex.get(idx);
+          if (!entry) {
+            entry = {
+              id: tcDelta.id || `call_${idx}`,
+              name: tcDelta.function?.name ?? '',
+              args: '',
+              started: false,
+            };
+            toolCallsByIndex.set(idx, entry);
+          } else {
+            if (tcDelta.id && entry.id === `call_${idx}`) {
+              entry.id = tcDelta.id;
             }
-          : {}),
-        ...(chunk.usage.prompt_tokens_details?.cached_tokens !== undefined
-          ? {
-              cachedInputTokens:
-                chunk.usage.prompt_tokens_details.cached_tokens,
+            if (tcDelta.function?.name && !entry.name) {
+              entry.name = tcDelta.function.name;
             }
-          : {}),
-      };
-      yield { type: 'usage', usage };
-    }
-
-    const choice = chunk.choices?.[0];
-    if (!choice) continue;
-
-    if (choice.finish_reason) {
-      finishReason = mapFinishReason(choice.finish_reason);
-    }
-
-    const delta = choice.delta;
-    if (!delta) continue;
-
-    const reasoningChunk = delta.reasoning_content ?? delta.reasoning;
-    if (typeof reasoningChunk === 'string' && reasoningChunk.length > 0) {
-      budget.consume(reasoningChunk);
-      reasoning += reasoningChunk;
-      yield { type: 'reasoning_delta', text: reasoningChunk };
-    }
-
-    if (typeof delta.content === 'string' && delta.content.length > 0) {
-      budget.consume(delta.content);
-      text += delta.content;
-      yield { type: 'text_delta', text: delta.content };
-    }
-
-    if (Array.isArray(delta.tool_calls)) {
-      for (const tcDelta of delta.tool_calls) {
-        const idx = tcDelta.index ?? 0;
-        let entry = toolCallsByIndex.get(idx);
-        if (!entry) {
-          entry = {
-            id: tcDelta.id || `call_${idx}`,
-            name: tcDelta.function?.name ?? '',
-            args: '',
-            started: false,
-          };
-          toolCallsByIndex.set(idx, entry);
-        } else {
-          if (tcDelta.id && entry.id === `call_${idx}`) {
-            entry.id = tcDelta.id;
           }
-          if (tcDelta.function?.name && !entry.name) {
-            entry.name = tcDelta.function.name;
+
+          if (!entry.started && entry.name) {
+            entry.started = true;
+            yield {
+              type: 'tool_call_start',
+              index: idx,
+              id: entry.id,
+              name: entry.name,
+            };
+          }
+
+          const argsDelta = tcDelta.function?.arguments;
+          if (typeof argsDelta === 'string' && argsDelta.length > 0) {
+            acc.consumeToolArgs(argsDelta);
+            entry.args += argsDelta;
+            yield {
+              type: 'tool_call_delta',
+              index: idx,
+              id: entry.id,
+              argumentsDelta: argsDelta,
+            };
           }
         }
-
-        if (!entry.started && entry.name) {
-          entry.started = true;
+      }
+      return undefined;
+    },
+    *onFinish(toolCallsByIndex, acc) {
+      const sorted = [...toolCallsByIndex.entries()].sort(([a], [b]) => a - b);
+      for (const [idx, entry] of sorted) {
+        if (!entry.started) {
           yield {
             type: 'tool_call_start',
             index: idx,
@@ -301,67 +277,8 @@ export async function* streamOpenAiChat(
             name: entry.name,
           };
         }
-
-        const argsDelta = tcDelta.function?.arguments;
-        if (typeof argsDelta === 'string' && argsDelta.length > 0) {
-          budget.consume(argsDelta);
-          entry.args += argsDelta;
-          yield {
-            type: 'tool_call_delta',
-            index: idx,
-            id: entry.id,
-            argumentsDelta: argsDelta,
-          };
-        }
+        yield acc.recordToolCallDone(idx, entry.id, entry.name, entry.args);
       }
-    }
-  }
-
-  const orderedIndices = Array.from(toolCallsByIndex.keys()).sort(
-    (a, b) => a - b,
-  );
-  const toolCalls: LlmToolCall[] = [];
-  for (const idx of orderedIndices) {
-    const entry = toolCallsByIndex.get(idx);
-    if (!entry) continue;
-    if (!entry.started) {
-      yield {
-        type: 'tool_call_start',
-        index: idx,
-        id: entry.id,
-        name: entry.name,
-      };
-    }
-    const normalizedArgs = entry.args.trim() === '' ? '{}' : entry.args;
-    const toolCall: LlmToolCall = {
-      id: entry.id,
-      name: entry.name,
-      argumentsJson: normalizedArgs,
-    };
-    toolCalls.push(toolCall);
-    yield { type: 'tool_call_done', index: idx, toolCall };
-  }
-
-  if (toolCalls.length > 0 && finishReason === 'unknown') {
-    finishReason = 'tool_calls';
-  } else if (finishReason === 'unknown') {
-    finishReason = 'stop';
-  }
-
-  const response: LlmResponse = {
-    text,
-    reasoning,
-    toolCalls,
-    finishReason,
-    ...(usage ? { usage } : {}),
-  };
-
-  yield {
-    type: 'done',
-    finishReason,
-    ...(usage ? { usage } : {}),
-    response,
-  };
-
-  return response;
+    },
+  });
 }
