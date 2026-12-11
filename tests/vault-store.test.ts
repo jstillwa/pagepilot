@@ -365,7 +365,7 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
     expect(afterFailedSwitch[VAULT_META_KEY]).toMatchObject({ mode: 'vault' });
   });
 
-  it('does not advance metadata to session or vault when removing VAULT_CONVENIENCE_KEY fails', async () => {
+  it('preserves old convenience credentials and mode when local.set(meta) fails during convenience -> session/vault', async () => {
     vi.spyOn(fakeBrowser.storage.local, 'setAccessLevel').mockResolvedValue(
       undefined,
     );
@@ -377,42 +377,123 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
       apiKey: 'sk-stale-convenience',
     });
 
-    const removeSpy = vi
-      .spyOn(fakeBrowser.storage.local, 'remove')
-      .mockRejectedValue(new Error('cleanup remove rejected'));
+    const originalSet = fakeBrowser.storage.local.set.bind(
+      fakeBrowser.storage.local,
+    );
+    const localSetSpy = vi
+      .spyOn(fakeBrowser.storage.local, 'set')
+      .mockImplementation(async (items) => {
+        if (Object.hasOwn(items, VAULT_META_KEY)) {
+          throw new Error('meta write rejected');
+        }
+        return originalSet(items);
+      });
 
     await expect(
       store.setMode('session', { preserveCredentials: true }),
-    ).rejects.toThrow('cleanup remove rejected');
+    ).rejects.toThrow('meta write rejected');
 
     expect((await store.getStatus()).mode).toBe('convenience');
-    let localDump = await fakeBrowser.storage.local.get(null);
-    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeDefined();
+    expect((await store.getCredential('gemini'))?.apiKey).toBe(
+      'sk-stale-convenience',
+    );
 
     await expect(
       store.setMode('vault', {
         passphrase: 'new-vault-pass',
         preserveCredentials: true,
       }),
-    ).rejects.toThrow('cleanup remove rejected');
+    ).rejects.toThrow('meta write rejected');
 
     expect((await store.getStatus()).mode).toBe('convenience');
-    localDump = await fakeBrowser.storage.local.get(null);
-    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeDefined();
-
-    removeSpy.mockRestore();
-
-    // Retrying once storage.local.remove recovers completes cleanly and deletes plaintext.
-    await store.setMode('session', { preserveCredentials: true });
-    expect((await store.getStatus()).mode).toBe('session');
-    localDump = await fakeBrowser.storage.local.get(null);
-    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeUndefined();
+    const localDump = await fakeBrowser.storage.local.get(null);
+    expect(localDump[VAULT_CIPHERTEXT_KEY]).toBeUndefined();
     expect((await store.getCredential('gemini'))?.apiKey).toBe(
       'sk-stale-convenience',
     );
+
+    localSetSpy.mockRestore();
   });
 
-  it('preserves VAULT_CIPHERTEXT_KEY when local.set(VAULT_META_KEY) fails during vault -> session setMode', async () => {
+  it('wipes plaintext atomically even when follow-up local.remove rejects', async () => {
+    const rawMap = new Map<string, unknown>();
+    const literalLocal = {
+      get: async (
+        keys?: string | string[] | Record<string, unknown> | null,
+      ) => {
+        if (keys === null || keys === undefined) {
+          return Object.fromEntries(rawMap.entries());
+        }
+        if (typeof keys === 'string') {
+          return rawMap.has(keys) ? { [keys]: rawMap.get(keys) } : {};
+        }
+        if (Array.isArray(keys)) {
+          const out: Record<string, unknown> = {};
+          for (const k of keys) {
+            if (rawMap.has(k)) out[k] = rawMap.get(k);
+          }
+          return out;
+        }
+        const out: Record<string, unknown> = {};
+        for (const [k, def] of Object.entries(keys)) {
+          out[k] = rawMap.has(k) ? rawMap.get(k) : def;
+        }
+        return out;
+      },
+      set: async (items: Record<string, unknown>) => {
+        for (const [k, v] of Object.entries(items)) {
+          rawMap.set(k, v);
+        }
+      },
+      remove: async () => {
+        throw new Error('cleanup remove rejected');
+      },
+      setAccessLevel: async () => undefined,
+    };
+
+    const store = new VaultStore({ localStorage: literalLocal });
+    await store.setMode('convenience', { explicitOptIn: true });
+    await store.setCredential({
+      providerId: 'gemini',
+      apiKey: 'sk-must-not-linger',
+    });
+
+    await store.setMode('session', { preserveCredentials: true });
+    expect((await store.getStatus()).mode).toBe('session');
+    expect(rawMap.get(VAULT_CONVENIENCE_KEY)).toBeNull();
+    expect(JSON.stringify(Object.fromEntries(rawMap.entries()))).not.toContain(
+      'sk-must-not-linger',
+    );
+    expect((await store.getCredential('gemini'))?.apiKey).toBe(
+      'sk-must-not-linger',
+    );
+
+    await store.setMode('convenience', {
+      explicitOptIn: true,
+      preserveCredentials: true,
+    });
+    expect(rawMap.get(VAULT_CIPHERTEXT_KEY)).toBeNull();
+
+    await store.setMode('vault', {
+      passphrase: 'atomic-vault-pass',
+      preserveCredentials: true,
+    });
+    expect((await store.getStatus()).mode).toBe('vault');
+    expect(rawMap.get(VAULT_CONVENIENCE_KEY)).toBeNull();
+    expect(JSON.stringify(Object.fromEntries(rawMap.entries()))).not.toContain(
+      'sk-must-not-linger',
+    );
+    await store.lock();
+    await store.unlock('atomic-vault-pass');
+    expect((await store.getCredential('gemini'))?.apiKey).toBe(
+      'sk-must-not-linger',
+    );
+  });
+
+  it('preserves VAULT_CIPHERTEXT_KEY when local.set(VAULT_META_KEY) fails during vault -> session or vault -> convenience', async () => {
+    vi.spyOn(fakeBrowser.storage.local, 'setAccessLevel').mockResolvedValue(
+      undefined,
+    );
     const store = new VaultStore();
     await store.initializeVault('vault-keep-pass');
     await store.setCredential({
@@ -436,11 +517,19 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
       store.setMode('session', { preserveCredentials: true }),
     ).rejects.toThrow('meta write rejected');
 
+    await expect(
+      store.setMode('convenience', {
+        explicitOptIn: true,
+        preserveCredentials: true,
+      }),
+    ).rejects.toThrow('meta write rejected');
+
     localSetSpy.mockRestore();
 
     expect((await store.getStatus()).mode).toBe('vault');
-    const localDump = await fakeBrowser.storage.local.get(VAULT_CIPHERTEXT_KEY);
+    const localDump = await fakeBrowser.storage.local.get(null);
     expect(localDump[VAULT_CIPHERTEXT_KEY]).toBeDefined();
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeUndefined();
 
     await store.lock();
     await store.unlock('vault-keep-pass');

@@ -432,21 +432,26 @@ export class VaultStore {
       PBKDF2_ITERATIONS,
     );
 
-    await this.local.set({ [VAULT_CIPHERTEXT_KEY]: envelope });
     await this.writeSessionData(normalized);
-    if (meta.mode === 'convenience') {
-      await this.local.remove(VAULT_CONVENIENCE_KEY);
-    }
-    await this.writeMetadata({
-      mode: 'vault',
-      autoLockMinutes: meta.autoLockMinutes,
-      updatedAt: Date.now(),
+    await this.local.set({
+      [VAULT_CIPHERTEXT_KEY]: envelope,
+      [VAULT_CONVENIENCE_KEY]: null,
+      [VAULT_META_KEY]: {
+        mode: 'vault',
+        autoLockMinutes: meta.autoLockMinutes,
+        updatedAt: Date.now(),
+      } satisfies VaultMetadata,
     });
     this.activeKeyContext = {
       key,
       salt,
       iterations: PBKDF2_ITERATIONS,
     };
+    try {
+      await this.local.remove(VAULT_CONVENIENCE_KEY);
+    } catch {
+      // VAULT_CONVENIENCE_KEY was already wiped to null atomically above.
+    }
     await this.scheduleAutoLock(meta.autoLockMinutes);
   }
 
@@ -573,6 +578,7 @@ export class VaultStore {
       );
       await this.local.set({
         [VAULT_CONVENIENCE_KEY]: cloneVaultData(currentData),
+        [VAULT_CIPHERTEXT_KEY]: null,
         [VAULT_META_KEY]: {
           mode: 'convenience',
           autoLockMinutes: meta.autoLockMinutes,
@@ -583,7 +589,11 @@ export class VaultStore {
         } satisfies VaultMetadata,
       });
       this.activeKeyContext = null;
-      await this.local.remove(VAULT_CIPHERTEXT_KEY);
+      try {
+        await this.local.remove(VAULT_CIPHERTEXT_KEY);
+      } catch {
+        // VAULT_CIPHERTEXT_KEY was already wiped to null atomically above.
+      }
       await this.clearSessionData();
       await this.alarms.clear(VAULT_AUTOLOCK_ALARM);
       return;
@@ -591,22 +601,21 @@ export class VaultStore {
 
     if (mode === 'session') {
       await this.writeSessionData(currentData);
-      if (meta.mode === 'convenience') {
-        await this.local.remove(VAULT_CONVENIENCE_KEY);
-        await this.writeMetadata({
+      await this.local.set({
+        [VAULT_CIPHERTEXT_KEY]: null,
+        [VAULT_CONVENIENCE_KEY]: null,
+        [VAULT_META_KEY]: {
           mode: 'session',
           autoLockMinutes: meta.autoLockMinutes,
           updatedAt: Date.now(),
-        });
-      } else {
-        await this.writeMetadata({
-          mode: 'session',
-          autoLockMinutes: meta.autoLockMinutes,
-          updatedAt: Date.now(),
-        });
-        await this.local.remove(VAULT_CIPHERTEXT_KEY);
-      }
+        } satisfies VaultMetadata,
+      });
       this.activeKeyContext = null;
+      try {
+        await this.local.remove([VAULT_CIPHERTEXT_KEY, VAULT_CONVENIENCE_KEY]);
+      } catch {
+        // Retired keys were already wiped to null atomically above.
+      }
       await this.scheduleAutoLock(meta.autoLockMinutes);
       return;
     }
