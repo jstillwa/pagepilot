@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 const ROOT = process.cwd();
@@ -182,6 +182,7 @@ function verifyTarget(target, failures) {
     }
   }
 
+  const outRoot = path.resolve(target.outDir);
   for (const [label, rawIconPath] of iconEntries) {
     if (typeof rawIconPath !== 'string' || rawIconPath.length === 0) {
       failures.push(
@@ -191,18 +192,16 @@ function verifyTarget(target, failures) {
     }
     const relIconPath = rawIconPath.replace(/^\/+/, '');
     const fullIconPath = path.resolve(target.outDir, relIconPath);
-    const outRoot = path.resolve(target.outDir);
     if (!fullIconPath.startsWith(`${outRoot}${path.sep}`)) {
       failures.push(
         `[${target.name}] ${label} escapes bundle directory: ${rawIconPath}`,
       );
       continue;
     }
+    const iconStat = statSync(fullIconPath, { throwIfNoEntry: false });
     assert(
       failures,
-      existsSync(fullIconPath) &&
-        statSync(fullIconPath).isFile() &&
-        statSync(fullIconPath).size > 0,
+      Boolean(iconStat?.isFile() && iconStat.size > 0),
       `[${target.name}] missing or empty declared icon ${label} (${rawIconPath}) at ${fullIconPath}`,
     );
   }
@@ -331,7 +330,7 @@ function runWebExtLint(firefoxDir, failures) {
     );
   }
   console.log(
-    `web-ext lint: ${report.summary?.errors ?? 0} errors, ${report.summary?.warnings ?? 0} warnings, ${report.summary?.notices ?? 0} notices`,
+    `web-ext lint: ${errorCount} errors, ${report.summary?.warnings ?? 0} warnings, ${report.summary?.notices ?? 0} notices`,
   );
 }
 
