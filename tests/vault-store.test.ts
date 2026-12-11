@@ -365,6 +365,53 @@ describe('WS-2 VaultStore modes, isolation, and auto-lock (INV-004)', () => {
     expect(afterFailedSwitch[VAULT_META_KEY]).toMatchObject({ mode: 'vault' });
   });
 
+  it('does not advance metadata to session or vault when removing VAULT_CONVENIENCE_KEY fails', async () => {
+    vi.spyOn(fakeBrowser.storage.local, 'setAccessLevel').mockResolvedValue(
+      undefined,
+    );
+
+    const store = new VaultStore();
+    await store.setMode('convenience', { explicitOptIn: true });
+    await store.setCredential({
+      providerId: 'gemini',
+      apiKey: 'sk-stale-convenience',
+    });
+
+    const removeSpy = vi
+      .spyOn(fakeBrowser.storage.local, 'remove')
+      .mockRejectedValue(new Error('cleanup remove rejected'));
+
+    await expect(
+      store.setMode('session', { preserveCredentials: true }),
+    ).rejects.toThrow('cleanup remove rejected');
+
+    expect((await store.getStatus()).mode).toBe('convenience');
+    let localDump = await fakeBrowser.storage.local.get(null);
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeDefined();
+
+    await expect(
+      store.setMode('vault', {
+        passphrase: 'new-vault-pass',
+        preserveCredentials: true,
+      }),
+    ).rejects.toThrow('cleanup remove rejected');
+
+    expect((await store.getStatus()).mode).toBe('convenience');
+    localDump = await fakeBrowser.storage.local.get(null);
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeDefined();
+
+    removeSpy.mockRestore();
+
+    // Retrying once storage.local.remove recovers completes cleanly and deletes plaintext.
+    await store.setMode('session', { preserveCredentials: true });
+    expect((await store.getStatus()).mode).toBe('session');
+    localDump = await fakeBrowser.storage.local.get(null);
+    expect(localDump[VAULT_CONVENIENCE_KEY]).toBeUndefined();
+    expect((await store.getCredential('gemini'))?.apiKey).toBe(
+      'sk-stale-convenience',
+    );
+  });
+
   it('guards against prototype-pollution providerIds', async () => {
     const store = new VaultStore();
     await store.setMode('session');
