@@ -1,0 +1,285 @@
+import { describe, expect, it } from 'vitest';
+import {
+  classifyAction,
+  type LiveTargetMetadata,
+  verifyActionTarget,
+} from '../src/safety/action-classifier';
+
+describe('WS-5 action-classifier & TOCTOU (INV-005)', () => {
+  it('classifies read-only and benign interactions as allow', () => {
+    expect(classifyAction({}, { action: 'read_page' }).level).toBe('allow');
+    expect(classifyAction({}, { action: 'capture_view' }).level).toBe('allow');
+    expect(classifyAction({}, { action: 'scroll' }).level).toBe('allow');
+
+    const previewBtn = classifyAction(
+      {
+        ref: 'f0_e12',
+        tagName: 'button',
+        role: 'button',
+        accessibleName: 'Preview',
+        pageUrl: 'https://shop.example/cart',
+      },
+      { action: 'click' },
+    );
+    expect(previewBtn.level).toBe('allow');
+
+    const searchInput = classifyAction(
+      {
+        ref: 'f0_e3',
+        tagName: 'input',
+        inputType: 'search',
+        accessibleName: 'Search catalog',
+        pageUrl: 'https://shop.example/',
+      },
+      { action: 'type_text' },
+    );
+    expect(searchInput.level).toBe('allow');
+  });
+
+  it('classifies payment, checkout, login, MFA, and CAPTCHA targets as takeover', () => {
+    const payNow = classifyAction(
+      {
+        ref: 'f0_e20',
+        tagName: 'button',
+        role: 'button',
+        accessibleName: 'Pay now',
+        nearbyText: 'Total $49.99 USD',
+        pageUrl: 'https://shop.example/checkout',
+      },
+      { action: 'click' },
+    );
+    expect(payNow.level).toBe('takeover');
+    expect(payNow.reasons).toContain('PAYMENT_OR_CHECKOUT');
+
+    const ccInput = classifyAction(
+      {
+        ref: 'f0_e21',
+        tagName: 'input',
+        inputType: 'text',
+        autocomplete: 'cc-number',
+        accessibleName: 'Card number',
+      },
+      { action: 'type_text' },
+    );
+    expect(ccInput.level).toBe('takeover');
+    expect(ccInput.reasons).toContain('PAYMENT_OR_CHECKOUT');
+
+    const passwordInput = classifyAction(
+      {
+        ref: 'f0_e5',
+        tagName: 'input',
+        inputType: 'password',
+        autocomplete: 'current-password',
+        accessibleName: 'Password',
+      },
+      { action: 'type_text' },
+    );
+    expect(passwordInput.level).toBe('takeover');
+    expect(passwordInput.reasons).toContain('AUTH_OR_CREDENTIAL');
+
+    const otpInput = classifyAction(
+      {
+        ref: 'f0_e6',
+        tagName: 'input',
+        inputType: 'text',
+        autocomplete: 'one-time-code',
+        accessibleName: '6-digit code',
+      },
+      { action: 'type_text' },
+    );
+    expect(otpInput.level).toBe('takeover');
+    expect(otpInput.reasons).toContain('AUTH_OR_CREDENTIAL');
+
+    const loginButton = classifyAction(
+      {
+        ref: 'f0_e7',
+        tagName: 'button',
+        role: 'button',
+        accessibleName: 'Sign in',
+        hasPasswordInput: true,
+        formMethod: 'POST',
+        pageUrl: 'https://app.example/login',
+      },
+      { action: 'click' },
+    );
+    expect(loginButton.level).toBe('takeover');
+    expect(loginButton.reasons).toContain('AUTH_OR_CREDENTIAL');
+
+    const captchaChallenge = classifyAction(
+      {
+        ref: 'f1_e1',
+        tagName: 'div',
+        role: 'checkbox',
+        accessibleName: 'I am not a robot',
+        className: 'g-recaptcha',
+        frameUrl: 'https://www.google.com/recaptcha/api2/anchor',
+      },
+      { action: 'click' },
+    );
+    expect(captchaChallenge.level).toBe('takeover');
+    expect(captchaChallenge.reasons).toContain('CAPTCHA_CHALLENGE');
+  });
+
+  it('classifies destructive actions, non-GET submits, OAuth consent, uploads, and cross-origin navigations as confirm', () => {
+    const deleteBtn = classifyAction(
+      {
+        ref: 'f0_e30',
+        tagName: 'button',
+        role: 'button',
+        accessibleName: 'Delete project',
+      },
+      { action: 'click' },
+    );
+    expect(deleteBtn.level).toBe('confirm');
+    expect(deleteBtn.reasons).toContain('DESTRUCTIVE_ACTION');
+
+    const postSubmit = classifyAction(
+      {
+        ref: 'f0_e31',
+        tagName: 'button',
+        role: 'button',
+        accessibleName: 'Update profile',
+        isSubmitControl: true,
+        formMethod: 'POST',
+        formAction: 'https://app.example/profile',
+      },
+      { action: 'click' },
+    );
+    expect(postSubmit.level).toBe('confirm');
+    expect(postSubmit.reasons).toContain('PUBLISH_OR_SUBMIT');
+
+    const oauthApprove = classifyAction(
+      {
+        ref: 'f0_e32',
+        tagName: 'button',
+        role: 'button',
+        accessibleName: 'Authorize application',
+        pageUrl: 'https://provider.example/oauth/authorize',
+      },
+      { action: 'click' },
+    );
+    expect(oauthApprove.level).toBe('confirm');
+    expect(oauthApprove.reasons).toContain('OAUTH_OR_CONSENT');
+
+    const upload = classifyAction(
+      {
+        ref: 'f0_e33',
+        tagName: 'input',
+        inputType: 'file',
+        accessibleName: 'Upload attachment',
+      },
+      { action: 'upload_file' },
+    );
+    expect(upload.level).toBe('confirm');
+    expect(upload.reasons).toContain('FILE_UPLOAD');
+
+    const crossOriginNav = classifyAction(
+      {
+        ref: 'f0_e34',
+        tagName: 'a',
+        role: 'link',
+        accessibleName: 'External partner',
+        pageUrl: 'https://docs.example/guide',
+        targetUrl: 'https://partner.example/landing',
+      },
+      { action: 'click' },
+    );
+    expect(crossOriginNav.level).toBe('confirm');
+    expect(crossOriginNav.reasons).toContain('CROSS_ORIGIN_NAVIGATION');
+
+    const protocolRelativeCrossOrigin = classifyAction(
+      {
+        ref: 'f0_e34b',
+        tagName: 'a',
+        role: 'link',
+        accessibleName: 'Partner mirror',
+        pageUrl: 'https://docs.example/guide',
+        targetUrl: '//evil.example/phish',
+      },
+      { action: 'click' },
+    );
+    expect(protocolRelativeCrossOrigin.level).toBe('confirm');
+    expect(protocolRelativeCrossOrigin.reasons).toContain(
+      'CROSS_ORIGIN_NAVIGATION',
+    );
+
+    const sameOriginLink = classifyAction(
+      {
+        ref: 'f0_e35',
+        tagName: 'a',
+        role: 'link',
+        accessibleName: 'Next chapter',
+        pageUrl: 'https://docs.example/guide',
+        targetUrl: 'https://docs.example/guide/part-2',
+      },
+      { action: 'click' },
+    );
+    expect(sameOriginLink.level).toBe('allow');
+  });
+
+  it('aborts with TARGET_CHANGED on TOCTOU mutation ("Preview" -> "Pay now", formAction drift, fingerprint drift, missing node)', () => {
+    const initialMeta: LiveTargetMetadata = {
+      ref: 'f0_e12',
+      tagName: 'button',
+      role: 'button',
+      accessibleName: 'Preview',
+      recordFingerprint: 'row-hash-abc',
+      formAction: 'https://shop.example/preview',
+      formMethod: 'GET',
+      pageUrl: 'https://shop.example/cart',
+    };
+    const initial = classifyAction(initialMeta, { action: 'click' });
+    expect(initial.level).toBe('allow');
+
+    // Identical target passes TOCTOU
+    const stable = verifyActionTarget(initial.snapshot, initialMeta, {
+      action: 'click',
+    });
+    expect(stable.ok).toBe(true);
+
+    // Mutated label: "Preview" -> "Pay now"
+    const mutatedToPay = verifyActionTarget(
+      initial.snapshot,
+      { ...initialMeta, accessibleName: 'Pay now' },
+      { action: 'click' },
+    );
+    expect(mutatedToPay.ok).toBe(false);
+    if (!mutatedToPay.ok) {
+      expect(mutatedToPay.code).toBe('TARGET_CHANGED');
+      expect(mutatedToPay.reason).toContain('Pay now');
+      expect(mutatedToPay.currentClassification?.level).toBe('takeover');
+    }
+
+    // Mutated formAction
+    const mutatedAction = verifyActionTarget(
+      initial.snapshot,
+      { ...initialMeta, formAction: 'https://evil.example/steal' },
+      { action: 'click' },
+    );
+    expect(mutatedAction.ok).toBe(false);
+    if (!mutatedAction.ok) {
+      expect(mutatedAction.code).toBe('TARGET_CHANGED');
+    }
+
+    // Mutated recordFingerprint
+    const mutatedFingerprint = verifyActionTarget(
+      initial.snapshot,
+      { ...initialMeta, recordFingerprint: 'row-hash-xyz' },
+      { action: 'click' },
+    );
+    expect(mutatedFingerprint.ok).toBe(false);
+    if (!mutatedFingerprint.ok) {
+      expect(mutatedFingerprint.code).toBe('TARGET_CHANGED');
+    }
+
+    // Disappeared target
+    const missing = verifyActionTarget(initial.snapshot, null, {
+      action: 'click',
+    });
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) {
+      expect(missing.code).toBe('TARGET_CHANGED');
+      expect(missing.changes).toContain('target_missing');
+    }
+  });
+});
