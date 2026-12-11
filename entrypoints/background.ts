@@ -9,6 +9,11 @@ import {
 } from '../src/background/rpc';
 import type { BrowserDriver, RpcResponse } from '../src/driver/types';
 import { createZeroCdpDriver } from '../src/driver/zero-cdp-driver';
+import {
+  cleanupStaleManagedDnrRules,
+  type DnrApiAdapter,
+} from '../src/safety/dnr-policy';
+import { VaultStore } from '../src/vault/vault-store';
 
 function isTrustedExtensionSender(
   sender: Browser.runtime.MessageSender,
@@ -98,6 +103,44 @@ export function registerBackgroundRpc(
   };
 }
 
+export interface BackgroundStartupHandle {
+  dispose: () => void;
+  dnrCleanupPromise: Promise<number[]>;
+}
+
+export function initializeBackground(options?: {
+  driver?: BrowserDriver;
+  sessionStore?: SessionModeStore;
+  vaultStore?: VaultStore;
+  dnr?: DnrApiAdapter;
+}): BackgroundStartupHandle {
+  const disposeRpc = registerBackgroundRpc(
+    options?.driver,
+    options?.sessionStore,
+  );
+  const vaultStore = options?.vaultStore ?? new VaultStore();
+  const disposeAutoLock = vaultStore.registerAutoLockListener();
+
+  const canRunDnrCleanup =
+    options?.dnr !== undefined ||
+    (typeof browser.declarativeNetRequest?.getSessionRules === 'function' &&
+      typeof browser.declarativeNetRequest?.updateSessionRules === 'function');
+
+  const dnrCleanupPromise = canRunDnrCleanup
+    ? cleanupStaleManagedDnrRules(
+        options?.dnr ? { dnr: options.dnr } : undefined,
+      ).catch(() => [])
+    : Promise.resolve([]);
+
+  return {
+    dispose: () => {
+      disposeRpc();
+      disposeAutoLock();
+    },
+    dnrCleanupPromise,
+  };
+}
+
 export default defineBackground(() => {
-  registerBackgroundRpc();
+  initializeBackground();
 });
