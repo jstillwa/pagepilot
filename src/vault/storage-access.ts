@@ -1,5 +1,6 @@
 import { browser } from 'wxt/browser';
-import { isPlainObject } from '../shared/guards';
+import { getErrorMessage } from '../shared/errors';
+import { isFiniteNumber, isPlainObject } from '../shared/guards';
 import type { EncryptedVaultEnvelope } from './crypto';
 import {
   VaultLocalAccessLevelError,
@@ -85,9 +86,7 @@ export interface StorageAreaLike {
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-export function createEmptyVaultData(): VaultData {
-  return { credentials: {} };
-}
+export const createEmptyVaultData = (): VaultData => ({ credentials: {} });
 
 export function isVaultData(value: unknown): value is VaultData {
   return isPlainObject(value) && isPlainObject(value.credentials);
@@ -106,16 +105,10 @@ export function parseVaultMetadata(raw: unknown): VaultMetadata {
       ? raw.mode
       : 'vault';
   const autoLockMinutes =
-    typeof raw.autoLockMinutes === 'number' &&
-    Number.isFinite(raw.autoLockMinutes) &&
-    raw.autoLockMinutes >= 0
+    isFiniteNumber(raw.autoLockMinutes) && raw.autoLockMinutes >= 0
       ? raw.autoLockMinutes
       : DEFAULT_AUTOLOCK_MINUTES;
-  const updatedAt =
-    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
-      ? raw.updatedAt
-      : 0;
-
+  const updatedAt = isFiniteNumber(raw.updatedAt) ? raw.updatedAt : 0;
   return {
     mode,
     autoLockMinutes,
@@ -129,7 +122,7 @@ export function parseVaultMetadata(raw: unknown): VaultMetadata {
 export function assertSafeProviderId(providerId: string): void {
   if (
     typeof providerId !== 'string' ||
-    providerId.length === 0 ||
+    !providerId ||
     FORBIDDEN_KEYS.has(providerId)
   ) {
     throw new Error('Invalid providerId.');
@@ -256,14 +249,10 @@ export async function ensureLocalConvenienceAccessLevel(
   allowUnrestrictedLocalStorage?: boolean,
 ): Promise<void> {
   if (typeof area.setAccessLevel === 'function') {
-    try {
-      await area.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
-      return;
-    } catch {
-      throw new VaultLocalAccessLevelError(
-        'Failed to restrict storage.local to TRUSTED_CONTEXTS; refusing unencrypted convenience mode.',
-      );
-    }
+    if (await applyTrustedContextsAccessLevel(area)) return;
+    throw new VaultLocalAccessLevelError(
+      'Failed to restrict storage.local to TRUSTED_CONTEXTS; refusing unencrypted convenience mode.',
+    );
   }
   if (allowUnrestrictedLocalStorage !== true) {
     throw new VaultLocalAccessLevelError(
@@ -285,6 +274,31 @@ export async function atomicSetAndBestEffortRemove(
   }
 }
 
+async function rollbackSessionAfterLocalError(
+  session: StorageAreaLike,
+  priorSessionData: VaultData | null,
+  localErr: unknown,
+): Promise<never> {
+  try {
+    if (priorSessionData) {
+      await writeSessionVaultData(session, priorSessionData);
+    } else {
+      try {
+        await session.remove(VAULT_SESSION_KEY);
+      } catch {
+        await session.set({ [VAULT_SESSION_KEY]: null });
+      }
+    }
+  } catch (rollbackErr) {
+    const localMsg = getErrorMessage(localErr, 200, 'local write failed');
+    const rbMsg = getErrorMessage(rollbackErr, 200, 'session rollback failed');
+    throw new Error(
+      `Vault mode transition failed (${localMsg}) and session rollback failed (${rbMsg}).`,
+    );
+  }
+  throw localErr;
+}
+
 export async function commitModeStorage(
   local: StorageAreaLike,
   session: StorageAreaLike,
@@ -296,63 +310,67 @@ export async function commitModeStorage(
     allowUnrestrictedLocalStorage?: boolean;
   },
 ): Promise<void> {
-  const normalized = cloneVaultData(params.data);
+  const {
+    mode,
+    data,
+    autoLockMinutes,
+    ciphertext,
+    allowUnrestrictedLocalStorage,
+  } = params;
+  const normalized = cloneVaultData(data);
   const meta: VaultMetadata = {
-    mode: params.mode,
-    autoLockMinutes: params.autoLockMinutes,
+    mode,
+    autoLockMinutes,
     updatedAt: Date.now(),
-    ...(params.mode === 'convenience' &&
-    params.allowUnrestrictedLocalStorage === true
+    ...(mode === 'convenience' && allowUnrestrictedLocalStorage === true
       ? { allowUnrestrictedLocalStorage: true }
       : {}),
   };
 
-  if (params.mode === 'convenience') {
+  if (mode === 'convenience') {
     await ensureLocalConvenienceAccessLevel(
       local,
-      params.allowUnrestrictedLocalStorage,
+      allowUnrestrictedLocalStorage,
     );
-    await atomicSetAndBestEffortRemove(
-      local,
-      {
-        [VAULT_CONVENIENCE_KEY]: normalized,
-        [VAULT_CIPHERTEXT_KEY]: null,
-        [VAULT_META_KEY]: meta,
-      },
-      VAULT_CIPHERTEXT_KEY,
-    );
+    const items = {
+      [VAULT_CONVENIENCE_KEY]: normalized,
+      [VAULT_CIPHERTEXT_KEY]: null,
+      [VAULT_META_KEY]: meta,
+    };
+    await atomicSetAndBestEffortRemove(local, items, VAULT_CIPHERTEXT_KEY);
     await session.remove(VAULT_SESSION_KEY);
     await browser.alarms.clear(VAULT_AUTOLOCK_ALARM);
+    return;
+  }
+
+  if (mode === 'vault') {
+    const items = {
+      [VAULT_CIPHERTEXT_KEY]: ciphertext ?? null,
+      [VAULT_CONVENIENCE_KEY]: null,
+      [VAULT_META_KEY]: meta,
+    };
+    await atomicSetAndBestEffortRemove(local, items, VAULT_CONVENIENCE_KEY);
+    await writeSessionVaultData(session, normalized);
+    await scheduleVaultAutoLock(autoLockMinutes);
     return;
   }
 
   const priorSessionData = await readVaultData(session, VAULT_SESSION_KEY);
   await writeSessionVaultData(session, normalized);
   try {
-    await atomicSetAndBestEffortRemove(
-      local,
-      {
-        [VAULT_CIPHERTEXT_KEY]: params.ciphertext ?? null,
-        [VAULT_CONVENIENCE_KEY]: null,
-        [VAULT_META_KEY]: meta,
-      },
-      params.mode === 'session'
-        ? [VAULT_CIPHERTEXT_KEY, VAULT_CONVENIENCE_KEY]
-        : VAULT_CONVENIENCE_KEY,
-    );
+    const items = {
+      [VAULT_CIPHERTEXT_KEY]: null,
+      [VAULT_CONVENIENCE_KEY]: null,
+      [VAULT_META_KEY]: meta,
+    };
+    await atomicSetAndBestEffortRemove(local, items, [
+      VAULT_CIPHERTEXT_KEY,
+      VAULT_CONVENIENCE_KEY,
+    ]);
   } catch (err) {
-    try {
-      if (priorSessionData) {
-        await writeSessionVaultData(session, priorSessionData);
-      } else {
-        await session.remove(VAULT_SESSION_KEY);
-      }
-    } catch {
-      // Preserve original local write error if session rollback also fails.
-    }
-    throw err;
+    await rollbackSessionAfterLocalError(session, priorSessionData, err);
   }
-  await scheduleVaultAutoLock(params.autoLockMinutes);
+  await scheduleVaultAutoLock(autoLockMinutes);
 }
 
 export async function withVaultWriteLock<T>(
