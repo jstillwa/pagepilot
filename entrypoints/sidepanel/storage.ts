@@ -11,7 +11,11 @@ import {
 } from '../../src/providers/registry';
 import type { DomainPolicyConfig } from '../../src/safety/domain-policy';
 import { isPlainObject } from '../../src/shared/guards';
-import type { VaultStatus, VaultStore } from '../../src/vault/vault-store';
+import {
+  VaultLockedError,
+  type VaultStatus,
+  type VaultStore,
+} from '../../src/vault/vault-store';
 
 export const DISCLOSURE_STORAGE_KEY = 'byok_disclosure_accepted_v1';
 export const UI_SETTINGS_STORAGE_KEY = 'byok_ui_settings_v1';
@@ -63,24 +67,128 @@ export function formatDomainListText(entries?: readonly string[]): string {
   return entries?.join('\n') ?? '';
 }
 
+export interface SaveUiSettingsOptions {
+  readonly apiKey?: string;
+  readonly apiKeys?: readonly string[];
+  readonly vaultStore?: VaultStore;
+  readonly requireUnlockedForCustomBaseUrl?: boolean;
+}
+
+function decodeURIComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function collectNonEmptySecrets(
+  apiKeyOrKeys?: string | readonly string[],
+): string[] {
+  const rawList = Array.isArray(apiKeyOrKeys)
+    ? apiKeyOrKeys
+    : typeof apiKeyOrKeys === 'string'
+      ? [apiKeyOrKeys]
+      : [];
+  const unique = new Set<string>();
+  for (const item of rawList) {
+    if (typeof item === 'string' && item.trim().length > 0) {
+      unique.add(item);
+    }
+  }
+  return [...unique];
+}
+
+function urlContainsSecret(parsed: URL, secret: string): boolean {
+  const lowerSecret = secret.toLowerCase();
+  const lowerHost = parsed.hostname.toLowerCase();
+  const hostLabels = lowerHost.split('.').filter(Boolean);
+  if (
+    hostLabels.includes(lowerSecret) ||
+    (secret.length >= 3 && lowerHost.includes(lowerSecret))
+  ) {
+    return true;
+  }
+
+  for (const rawCred of [parsed.username, parsed.password]) {
+    if (!rawCred) continue;
+    if (
+      rawCred === secret ||
+      decodeURIComponentSafe(rawCred) === secret ||
+      (secret.length >= 3 &&
+        (rawCred.includes(secret) ||
+          decodeURIComponentSafe(rawCred).includes(secret)))
+    ) {
+      return true;
+    }
+  }
+
+  for (const val of parsed.searchParams.values()) {
+    if (val === secret || (secret.length >= 3 && val.includes(secret))) {
+      return true;
+    }
+  }
+
+  const hashValue = parsed.hash.startsWith('#')
+    ? parsed.hash.slice(1)
+    : parsed.hash;
+  if (hashValue === secret || decodeURIComponentSafe(hashValue) === secret) {
+    return true;
+  }
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  for (const seg of segments) {
+    if (seg === secret || decodeURIComponentSafe(seg) === secret) {
+      return true;
+    }
+  }
+
+  if (secret.length >= 3) {
+    const encodedSecret = encodeURIComponent(secret);
+    const haystack = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    const decodedHaystack = decodeURIComponentSafe(haystack);
+    if (
+      haystack.includes(secret) ||
+      haystack.includes(encodedSecret) ||
+      decodedHaystack.includes(secret)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Validates and normalizes a user-configured provider base URL before it is
  * persisted to browser.storage.local (INV-004). Rejects embedded credentials,
- * secret-bearing query params, disallowed schemes, or URLs containing apiKey.
+ * secret-bearing query params, disallowed schemes, or URLs containing any
+ * provided API key/secret in hostname, credentials, path, query, or hash.
  */
-export function validateCustomBaseUrl(rawUrl: string, apiKey?: string): string {
+export function validateCustomBaseUrl(
+  rawUrl: string,
+  apiKeyOrKeys?: string | readonly string[],
+): string {
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0) {
     return '';
   }
-  const parsed = validateProviderUrl(trimmed, apiKey);
+  const secrets = collectNonEmptySecrets(apiKeyOrKeys);
+  const parsed = validateProviderUrl(trimmed);
+  for (const secret of secrets) {
+    if (urlContainsSecret(parsed, secret)) {
+      throw new Error(
+        'Provider URL must not embed an API key or secret in hostname, path, query, or hash.',
+      );
+    }
+  }
   const normalizedPath = parsed.pathname.replace(/\/+$/, '');
   return `${parsed.origin}${normalizedPath}`;
 }
 
 function sanitizeUiSettings(
   raw: unknown,
-  options: { strictBaseUrl?: boolean; apiKey?: string } = {},
+  options: { strictBaseUrl?: boolean; apiKeys?: readonly string[] } = {},
 ): SidePanelUiSettings {
   const defaults = getDefaultUiSettings();
   if (!isPlainObject(raw)) {
@@ -102,7 +210,7 @@ function sanitizeUiSettings(
   let customBaseUrl = '';
   if (rawBaseUrl.length > 0) {
     try {
-      customBaseUrl = validateCustomBaseUrl(rawBaseUrl, options.apiKey);
+      customBaseUrl = validateCustomBaseUrl(rawBaseUrl, options.apiKeys);
     } catch (err) {
       if (options.strictBaseUrl) throw err;
     }
@@ -163,13 +271,54 @@ export async function loadUiSettings(): Promise<SidePanelUiSettings> {
   }
 }
 
+async function resolveSecretCheckKeys(
+  customBaseUrl: string,
+  options: SaveUiSettingsOptions,
+): Promise<string[]> {
+  const secrets = collectNonEmptySecrets([
+    ...(options.apiKey ? [options.apiKey] : []),
+    ...(options.apiKeys ?? []),
+  ]);
+  if (customBaseUrl.trim().length === 0 || !options.vaultStore) {
+    return secrets;
+  }
+
+  const status = await options.vaultStore.getStatus();
+  if (status.locked) {
+    if (
+      options.requireUnlockedForCustomBaseUrl ||
+      (status.mode === 'vault' && status.initialized)
+    ) {
+      throw new VaultLockedError(
+        'Unlock the key vault before saving a custom base URL so stored API keys can be checked.',
+      );
+    }
+    return secrets;
+  }
+
+  for (const pid of status.providerIds) {
+    const cred = await options.vaultStore.getCredential(pid);
+    if (!cred) continue;
+    if (cred.apiKey) secrets.push(cred.apiKey);
+    if (cred.headers) {
+      for (const val of Object.values(cred.headers)) {
+        if (val) secrets.push(val);
+      }
+    }
+  }
+  return collectNonEmptySecrets(secrets);
+}
+
 export async function saveUiSettings(
   settings: SidePanelUiSettings,
-  options: { apiKey?: string } = {},
+  options: SaveUiSettingsOptions = {},
 ): Promise<SidePanelUiSettings> {
+  const rawBaseUrl =
+    typeof settings.customBaseUrl === 'string' ? settings.customBaseUrl : '';
+  const apiKeys = await resolveSecretCheckKeys(rawBaseUrl, options);
   const sanitized = sanitizeUiSettings(settings, {
     strictBaseUrl: true,
-    apiKey: options.apiKey,
+    apiKeys,
   });
   await browser.storage.local.set({ [UI_SETTINGS_STORAGE_KEY]: sanitized });
   return sanitized;

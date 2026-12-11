@@ -14,6 +14,7 @@ import {
   saveMockScriptOverride,
   saveUiSettings,
   UI_SETTINGS_STORAGE_KEY,
+  validateCustomBaseUrl,
 } from '../entrypoints/sidepanel/storage';
 import {
   AgentOrchestrator,
@@ -1885,5 +1886,90 @@ describe('WS-7 Preact Side Panel UI', () => {
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+
+  it('rejects API keys/secrets embedded in customBaseUrl hostname or path and fails closed when checking vaultStore', async () => {
+    expect(() =>
+      validateCustomBaseUrl(
+        'https://syntheticopaque12345.example.net/v1',
+        'syntheticopaque12345',
+      ),
+    ).toThrow(/API key or secret/i);
+
+    expect(() =>
+      validateCustomBaseUrl(
+        'https://SUB-SYNTHETICOPAQUE12345.example.net/v1',
+        'syntheticopaque12345',
+      ),
+    ).toThrow(/API key or secret/i);
+
+    expect(() =>
+      validateCustomBaseUrl('https://k9.example.net/v1', ['other', 'k9']),
+    ).toThrow(/API key or secret/i);
+
+    await expect(
+      saveUiSettings(
+        {
+          ...getDefaultUiSettings(),
+          customBaseUrl: 'https://syntheticopaque12345.example.net/v1',
+        },
+        { apiKey: 'syntheticopaque12345' },
+      ),
+    ).rejects.toThrow(/API key or secret/i);
+
+    await expect(
+      saveUiSettings(
+        {
+          ...getDefaultUiSettings(),
+          customBaseUrl: 'https://api.example.net/v1/existing-vault-secret-123',
+        },
+        { apiKeys: ['existing-vault-secret-123'] },
+      ),
+    ).rejects.toThrow(/API key or secret/i);
+
+    const vaultStore = new VaultStore();
+    await vaultStore.initializeVault('vault-pass-check');
+    await vaultStore.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'existing-vault-secret-123',
+    });
+
+    await expect(
+      saveUiSettings(
+        {
+          ...getDefaultUiSettings(),
+          customBaseUrl: 'https://existing-vault-secret-123.example.net/v1',
+        },
+        { vaultStore },
+      ),
+    ).rejects.toThrow(/API key or secret/i);
+
+    await vaultStore.lock();
+    await expect(
+      saveUiSettings(
+        {
+          ...getDefaultUiSettings(),
+          customBaseUrl: 'https://api.example.net/v1',
+        },
+        { vaultStore },
+      ),
+    ).rejects.toThrow(/Unlock the key vault/i);
+
+    const uninitializedVault = new VaultStore();
+    await expect(
+      saveUiSettings(
+        {
+          ...getDefaultUiSettings(),
+          customBaseUrl: 'https://api.example.net/v1',
+        },
+        {
+          vaultStore: uninitializedVault,
+          requireUnlockedForCustomBaseUrl: true,
+        },
+      ),
+    ).rejects.toThrow(/Unlock the key vault/i);
+
+    const stored = await fakeBrowser.storage.local.get(UI_SETTINGS_STORAGE_KEY);
+    expect(stored[UI_SETTINGS_STORAGE_KEY]).toBeUndefined();
   });
 });
