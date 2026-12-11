@@ -322,6 +322,7 @@ export interface ActiveRunState {
   hasIncognitoTab: boolean;
   lastKnownUrl: string;
   readonly activeSecrets: string[];
+  readonly getActiveSecrets: () => Promise<readonly string[]>;
   readonly abortController: AbortController;
   dnrManager: DnrPolicyManager | null;
 }

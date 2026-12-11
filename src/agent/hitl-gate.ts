@@ -150,10 +150,9 @@ export async function executeAskUserHitl(
     target.run.abortController.signal,
   );
   const rawReply = decision.userResponse ?? decision.reason ?? '';
+  const liveSecrets = await target.run.getActiveSecrets();
   const scrubbedReply = redactText(
-    scrubDialogSecretAssignments(
-      redactSecrets(rawReply, target.run.activeSecrets),
-    ),
+    scrubDialogSecretAssignments(redactSecrets(rawReply, liveSecrets)),
   );
   const safeReceiptData = {
     ok: decision.approved,

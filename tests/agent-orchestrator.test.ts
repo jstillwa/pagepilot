@@ -2663,4 +2663,95 @@ describe('WS-6 Compiled tool registry & orchestrator integration (INV-002, INV-0
       response: '[User reply hidden]',
     });
   });
+
+  it('INV-004: refreshes vault secrets at ask_user resolution time to scrub keys added mid-run', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const vaultStore = new VaultStore();
+    await vaultStore.initializeVault('vault-pass-midrun');
+    await vaultStore.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'opaque-initial-key-0001',
+    });
+
+    const midRunAddedKey = 'opaque-added-midrun-8844';
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const events: OrchestratorEvent[] = [];
+
+    const orch = new AgentOrchestrator({
+      driver,
+      vaultStore,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          seenRequests.push(structuredClone(req));
+          return baseClient.stream({
+            ...req,
+            target: {
+              wire: 'mock',
+              baseUrl: '',
+              model: 'mock-model',
+              providerId: 'mock',
+            },
+          });
+        }),
+        complete: baseClient.complete,
+      },
+      onHitlRequest: async () => {
+        // User adds/rotates Provider B's key in SettingsDrawer WHILE run is active
+        await vaultStore.setCredential({
+          providerId: 'anthropic',
+          apiKey: midRunAddedKey,
+        });
+        return {
+          approved: true,
+          userResponse: midRunAddedKey,
+        };
+      },
+      onEvent: (e) => events.push(e),
+    });
+
+    const res = await orch.run({
+      sessionId: 'sess-midrun-vault-ask',
+      goal: 'Refresh vault secrets at ask_user resolution time',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'openai-responses',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'u1', name: 'ask_user', arguments: { prompt: 'Secret?' } },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    const serializedEvents = JSON.stringify(events);
+    const serializedReceipts = JSON.stringify(res.receipts);
+    const serializedRequestMessages = JSON.stringify(
+      seenRequests.map((r) => r.messages),
+    );
+    const serializedCheckpoint = JSON.stringify(
+      await sessionStore.loadCheckpoint('sess-midrun-vault-ask'),
+    );
+
+    expect(serializedEvents).not.toContain(midRunAddedKey);
+    expect(serializedReceipts).not.toContain(midRunAddedKey);
+    expect(serializedRequestMessages).not.toContain(midRunAddedKey);
+    expect(serializedCheckpoint).not.toContain(midRunAddedKey);
+    expect(res.receipts[0]?.data).toEqual({
+      ok: true,
+      response: '[User reply hidden]',
+    });
+  });
 });

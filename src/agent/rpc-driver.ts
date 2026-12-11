@@ -201,6 +201,12 @@ export async function initializeRunStateAndTarget(params: {
     hasIncognitoTab: params.hasIncognitoTab ?? false,
     lastKnownUrl: '',
     activeSecrets: [],
+    getActiveSecrets: async () => [
+      ...new Set([
+        ...runState.activeSecrets,
+        ...(await collectAllVaultSecrets(params.vaultStore)),
+      ]),
+    ],
     abortController: new AbortController(),
     dnrManager: null,
   };
