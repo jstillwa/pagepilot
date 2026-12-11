@@ -1111,7 +1111,7 @@ describe('WS-6 Compiled tool registry & orchestrator integration (INV-002, INV-0
     expect(driver.manageTabs).not.toHaveBeenCalled();
     expect(res.receipts[0]?.data).toEqual({
       ok: true,
-      response: 'staging',
+      response: '[User reply hidden]',
     });
     expect(res.receipts[1]?.errorCode).toBe('GUARDLIST_BLOCKED');
     expect(res.receipts[2]?.errorCode).toBe('TAB_NOT_ATTACHED');
@@ -2448,5 +2448,126 @@ describe('WS-6 Compiled tool registry & orchestrator integration (INV-002, INV-0
         providerId: 'mock',
       }),
     ).rejects.toBeInstanceOf(AgentDomainBlockedError);
+  });
+
+  it('INV-004: scrubs opaque active BYOK apiKey/header secrets from ask_user replies across hitl_resolved, receipts, checkpoints, and LLM requests while preserving legitimate replies', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const opaqueApiKey = 'opaque-custom-key-9911';
+    const opaqueHeaderSecret = 'opaque-hdr-secret-7733';
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const events: OrchestratorEvent[] = [];
+
+    let askCount = 0;
+    const orch = new AgentOrchestrator({
+      driver,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          seenRequests.push(structuredClone(req));
+          return baseClient.stream(req);
+        }),
+        complete: baseClient.complete,
+      },
+      onHitlRequest: async () => {
+        askCount += 1;
+        if (askCount === 1) {
+          return {
+            approved: true,
+            userResponse: `${opaqueApiKey} and ${opaqueHeaderSecret}`,
+          };
+        }
+        return { approved: true, userResponse: 'staging' };
+      },
+      onEvent: (e) => events.push(e),
+    });
+
+    const res = await orch.run({
+      sessionId: 'sess-opaque-ask',
+      goal: 'Handle opaque secret in ask_user safely',
+      tabId: 10,
+      mode: 'read',
+      target: {
+        wire: 'mock',
+        baseUrl: '',
+        model: 'mock-model',
+        apiKey: opaqueApiKey,
+        headers: { 'x-custom-auth': opaqueHeaderSecret },
+        providerId: 'mock',
+      },
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'u1', name: 'ask_user', arguments: { prompt: 'Input 1?' } },
+            ],
+          },
+          {
+            toolCalls: [
+              { id: 'u2', name: 'ask_user', arguments: { prompt: 'Env?' } },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+
+    // 1. Neither opaque secret ever appears in events (hitl_resolved/tool_execution_done),
+    //    receipts, checkpoints, session storage, or LLM requests!
+    const serializedEvents = JSON.stringify(events);
+    const serializedReceipts = JSON.stringify(res.receipts);
+    const serializedRequestMessages = JSON.stringify(
+      seenRequests.map((r) => r.messages),
+    );
+    const loadedCheckpoint =
+      await sessionStore.loadCheckpoint('sess-opaque-ask');
+    const serializedCheckpoint = JSON.stringify(loadedCheckpoint);
+    const sessionDump = JSON.stringify(
+      await fakeBrowser.storage.session.get(null),
+    );
+
+    for (const secret of [opaqueApiKey, opaqueHeaderSecret]) {
+      expect(serializedEvents).not.toContain(secret);
+      expect(serializedReceipts).not.toContain(secret);
+      expect(serializedRequestMessages).not.toContain(secret);
+      expect(serializedCheckpoint).not.toContain(secret);
+      expect(sessionDump).not.toContain(secret);
+    }
+
+    // 2. hitl_resolved omits raw userResponse even for legitimate replies
+    const resolvedEvents = events.filter((e) => e.type === 'hitl_resolved');
+    expect(resolvedEvents).toHaveLength(2);
+    for (const ev of resolvedEvents) {
+      if (ev.type === 'hitl_resolved') {
+        expect(ev.decision).toEqual({ approved: true });
+      }
+    }
+
+    // 3. receipt.data stores safe placeholder instead of raw reply
+    expect(res.receipts[0]?.data).toEqual({
+      ok: true,
+      response: '[User reply hidden]',
+    });
+    expect(res.receipts[1]?.data).toEqual({
+      ok: true,
+      response: '[User reply hidden]',
+    });
+
+    // 4. Legitimate non-secret reply 'staging' still reaches the LLM in Turn 3
+    const turn3ToolMsgs =
+      seenRequests[2]?.messages.filter((m) => m.role === 'tool') ?? [];
+    expect(
+      turn3ToolMsgs.some(
+        (m) => m.role === 'tool' && m.content.includes('staging'),
+      ),
+    ).toBe(true);
   });
 });

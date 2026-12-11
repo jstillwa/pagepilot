@@ -1,6 +1,8 @@
 import type { CompiledToolName } from '../driver/types';
+import { redactSecrets } from '../llm/redaction';
 import type { ActionClassification } from '../safety/action-classifier';
-import { redactReceipt, redactText, redactUrl } from '../safety/redactor';
+import { redactText, redactUrl } from '../safety/redactor';
+import { scrubDialogSecretAssignments } from '../safety/secret-patterns';
 import {
   type ActiveRunState,
   createAgentId,
@@ -34,7 +36,7 @@ export class HitlGate {
       type: 'hitl_resolved',
       sessionId: entry.request.sessionId,
       requestId,
-      decision,
+      decision: { approved: decision.approved },
     });
     entry.resolve(decision);
     return true;
@@ -78,7 +80,7 @@ export class HitlGate {
               type: 'hitl_resolved',
               sessionId: request.sessionId,
               requestId: request.id,
-              decision,
+              decision: { approved: decision.approved },
             });
             resolve(decision);
           },
@@ -147,10 +149,16 @@ export async function executeAskUserHitl(
     },
     target.run.abortController.signal,
   );
-  const cleanPayload = redactReceipt({
+  const rawReply = decision.userResponse ?? decision.reason ?? '';
+  const scrubbedReply = redactText(
+    scrubDialogSecretAssignments(
+      redactSecrets(rawReply, target.run.activeSecrets),
+    ),
+  );
+  const safeReceiptData = {
     ok: decision.approved,
-    response: decision.userResponse ?? decision.reason ?? '',
-  });
+    response: '[User reply hidden]',
+  };
   return {
     receipt: {
       id: target.toolCallId,
@@ -161,12 +169,12 @@ export async function executeAskUserHitl(
       summary: decision.approved
         ? 'User answered prompt.'
         : 'User dismissed prompt.',
-      data: cleanPayload,
+      data: safeReceiptData,
       timestamp: Date.now(),
     },
     framedContent: target.run.promptFramer.frameUntrusted(
       'tool_receipt',
-      JSON.stringify(cleanPayload),
+      JSON.stringify({ ok: decision.approved, response: scrubbedReply }),
     ),
   };
 }

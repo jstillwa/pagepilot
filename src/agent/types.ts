@@ -321,6 +321,7 @@ export interface ActiveRunState {
   readonly lastSnapshots: Map<number, PageSnapshot>;
   hasIncognitoTab: boolean;
   lastKnownUrl: string;
+  readonly activeSecrets: string[];
   readonly abortController: AbortController;
   dnrManager: DnrPolicyManager | null;
 }

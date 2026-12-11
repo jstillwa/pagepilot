@@ -21,6 +21,7 @@ import type {
   ScreenshotResult,
 } from '../driver/types';
 import type { LlmClient } from '../llm/client';
+import { collectTargetSecrets } from '../llm/redaction';
 import {
   LlmError,
   type LlmProviderTarget,
@@ -50,25 +51,6 @@ import {
 export interface RpcBrowserDriver extends BrowserDriver {
   setSessionMode: (mode: AgentMode) => Promise<void>;
   clearSession: () => Promise<void>;
-}
-
-function isModeAwareDriver(driver: BrowserDriver): driver is BrowserDriver & {
-  setSessionMode: (mode: AgentMode) => Promise<void>;
-} {
-  return (
-    'setSessionMode' in driver &&
-    typeof (driver as { setSessionMode?: unknown }).setSessionMode ===
-      'function'
-  );
-}
-
-function isSessionClearableDriver(
-  driver: BrowserDriver,
-): driver is BrowserDriver & { clearSession: () => Promise<void> } {
-  return (
-    'clearSession' in driver &&
-    typeof (driver as { clearSession?: unknown }).clearSession === 'function'
-  );
 }
 
 async function sendRpcMessage<T>(message: unknown): Promise<T> {
@@ -160,15 +142,16 @@ export async function syncModeWithDriver(
   mode: AgentMode,
   driver: BrowserDriver,
 ): Promise<void> {
-  if (isModeAwareDriver(driver)) await driver.setSessionMode(mode);
+  const fn = (driver as { setSessionMode?: (m: AgentMode) => Promise<void> })
+    .setSessionMode;
+  if (typeof fn === 'function') await fn.call(driver, mode);
 }
 
 export async function clearSessionWithDriver(
   driver: BrowserDriver,
 ): Promise<void> {
-  if (isSessionClearableDriver(driver)) {
-    await driver.clearSession().catch(() => {});
-  }
+  const fn = (driver as { clearSession?: () => Promise<void> }).clearSession;
+  if (typeof fn === 'function') await fn.call(driver).catch(() => {});
 }
 
 export async function initializeRunStateAndTarget(params: {
@@ -196,6 +179,7 @@ export async function initializeRunStateAndTarget(params: {
     lastSnapshots: new Map(),
     hasIncognitoTab: params.hasIncognitoTab ?? false,
     lastKnownUrl: '',
+    activeSecrets: [],
     abortController: new AbortController(),
     dnrManager: null,
   };
@@ -206,6 +190,7 @@ export async function initializeRunStateAndTarget(params: {
     params.options,
     params.vaultStore,
   );
+  runState.activeSecrets.push(...collectTargetSecrets(target));
   await syncModeWithDriver(params.mode, runState.driver);
   return { runState, target };
 }
