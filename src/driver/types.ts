@@ -21,17 +21,14 @@ export const READ_ONLY_TOOLS: readonly CompiledToolName[] = [
   'scroll',
   'capture_view',
   'ask_user',
-] as const;
+];
 
-export const MUTATING_TOOLS: readonly CompiledToolName[] = [
-  'click',
-  'type_text',
-  'select_option',
-  'press_key',
-  'upload_file',
-  'navigate',
-  'manage_tabs',
-] as const;
+const READ_ONLY_TOOL_SET: ReadonlySet<CompiledToolName> = new Set(
+  READ_ONLY_TOOLS,
+);
+
+export const MUTATING_TOOLS: readonly CompiledToolName[] =
+  COMPILED_TOOLS.filter((tool) => !READ_ONLY_TOOL_SET.has(tool));
 
 export interface Rect {
   x: number;
@@ -330,7 +327,6 @@ export interface ReadPageOptions {
 }
 
 export interface BrowserDriver {
-  readonly name: string;
   attachTab(tabId: number): Promise<void>;
   detachTab(tabId: number): Promise<void>;
   getAttachedTabs(): ReadonlySet<number>;
@@ -342,7 +338,6 @@ export interface BrowserDriver {
     tabId: number,
     options?: ScreenshotOptions,
   ): Promise<ScreenshotResult>;
-  readDialogEvents(tabId: number): Promise<DialogEvent[]>;
 }
 
 export type RpcErrorCode =

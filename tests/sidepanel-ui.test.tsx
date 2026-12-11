@@ -92,7 +92,6 @@ function createFakeDriver(
 ): BrowserDriver {
   const attached = new Set<number>();
   return {
-    name: 'fake-ui-driver',
     attachTab: async (tabId) => {
       attached.add(tabId);
     },
@@ -190,7 +189,6 @@ function createFakeDriver(
       inverseScale: 1,
       maskedRectCount: 0,
     }),
-    readDialogEvents: async () => [],
   };
 }
 

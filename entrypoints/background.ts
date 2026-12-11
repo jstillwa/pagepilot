@@ -1,5 +1,4 @@
 import { type Browser, browser } from 'wxt/browser';
-import { defineBackground } from 'wxt/utils/define-background';
 import {
   handleControlRpc,
   handleToolRpc,
@@ -9,10 +8,8 @@ import {
 } from '../src/background/rpc';
 import type { BrowserDriver, RpcResponse } from '../src/driver/types';
 import { createZeroCdpDriver } from '../src/driver/zero-cdp-driver';
-import {
-  cleanupStaleManagedDnrRules,
-  type DnrApiAdapter,
-} from '../src/safety/dnr-policy';
+import { cleanupStaleManagedDnrRules } from '../src/safety/dnr-policy';
+import { getErrorMessage } from '../src/shared/errors';
 import { VaultStore } from '../src/vault/vault-store';
 
 function isTrustedExtensionSender(
@@ -31,6 +28,33 @@ function isTrustedExtensionSender(
     return false;
   }
   return true;
+}
+
+function sendDriverError(
+  id: string,
+  err: unknown,
+  sendResponse: (response?: RpcResponse) => void,
+): void {
+  sendResponse({
+    id,
+    ok: false,
+    error: {
+      code: 'DRIVER_ERROR',
+      message: getErrorMessage(err, 0),
+    },
+  });
+}
+
+function ignorePanelError(action: (() => unknown) | undefined): Promise<void> {
+  if (typeof action !== 'function') return Promise.resolve();
+  try {
+    return Promise.resolve(action()).then(
+      () => undefined,
+      () => undefined,
+    );
+  } catch {
+    return Promise.resolve();
+  }
 }
 
 export function registerBackgroundRpc(
@@ -61,38 +85,13 @@ export function registerBackgroundRpc(
       return true;
     }
 
-    if (isControl) {
-      try {
-        sendResponse(handleControlRpc(message, sessionStore));
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        sendResponse({
-          id: message.id,
-          ok: false,
-          error: {
-            code: 'DRIVER_ERROR',
-            message: msg,
-          },
-        });
-      }
-      return true;
-    }
+    const pending = isControl
+      ? handleControlRpc(message, sessionStore, driver)
+      : handleToolRpc(message, driver, sessionStore);
 
-    void handleToolRpc(message, driver, sessionStore)
-      .then((res) => {
-        sendResponse(res);
-      })
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        sendResponse({
-          id: message.id,
-          ok: false,
-          error: {
-            code: 'DRIVER_ERROR',
-            message: msg,
-          },
-        });
-      });
+    void pending.then(sendResponse, (err) => {
+      sendDriverError(message.id, err, sendResponse);
+    });
 
     return true;
   };
@@ -117,46 +116,24 @@ type BrowserWithSidebarAction = typeof browser & {
   sidebarAction?: FirefoxSidebarActionApi;
 };
 
-export function initializeBackground(options?: {
-  driver?: BrowserDriver;
-  sessionStore?: SessionModeStore;
-  vaultStore?: VaultStore;
-  dnr?: DnrApiAdapter;
-}): BackgroundStartupHandle {
-  const disposeRpc = registerBackgroundRpc(
-    options?.driver,
-    options?.sessionStore,
-  );
-  const vaultStore = options?.vaultStore ?? new VaultStore();
+export function initializeBackground(): BackgroundStartupHandle {
+  const disposeRpc = registerBackgroundRpc();
+  const vaultStore = new VaultStore();
   const disposeAutoLock = vaultStore.registerAutoLockListener();
 
-  if (typeof browser.sidePanel?.setPanelBehavior === 'function') {
-    try {
-      void Promise.resolve(
-        browser.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }),
-      ).catch(() => {});
-    } catch {
-      // Ignore environments where sidePanel.setPanelBehavior is stubbed/unavailable.
-    }
-  }
+  void ignorePanelError(() =>
+    browser.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }),
+  );
 
   const onActionClicked = (tab: Browser.tabs.Tab): void => {
     const sidebarAction = (browser as BrowserWithSidebarAction).sidebarAction;
     if (typeof sidebarAction?.toggle === 'function') {
       try {
         void Promise.resolve(sidebarAction.toggle()).catch(() => {
-          try {
-            void Promise.resolve(sidebarAction.open?.()).catch(() => {});
-          } catch {
-            // Ignore fallback open errors.
-          }
+          void ignorePanelError(() => sidebarAction.open?.());
         });
       } catch {
-        try {
-          void Promise.resolve(sidebarAction.open?.()).catch(() => {});
-        } catch {
-          // Ignore fallback open errors.
-        }
+        void ignorePanelError(() => sidebarAction.open?.());
       }
       return;
     }
@@ -165,27 +142,20 @@ export function initializeBackground(options?: {
       typeof browser.sidePanel?.open === 'function' &&
       tab?.windowId != null
     ) {
-      try {
-        void Promise.resolve(
-          browser.sidePanel.open({ windowId: tab.windowId }),
-        ).catch(() => {});
-      } catch {
-        // Ignore environments where sidePanel.open is stubbed/unavailable.
-      }
+      void ignorePanelError(() =>
+        browser.sidePanel.open({ windowId: tab.windowId }),
+      );
     }
   };
 
   browser.action?.onClicked?.addListener(onActionClicked);
 
   const canRunDnrCleanup =
-    options?.dnr !== undefined ||
-    (typeof browser.declarativeNetRequest?.getSessionRules === 'function' &&
-      typeof browser.declarativeNetRequest?.updateSessionRules === 'function');
+    typeof browser.declarativeNetRequest?.getSessionRules === 'function' &&
+    typeof browser.declarativeNetRequest?.updateSessionRules === 'function';
 
   const dnrCleanupPromise = canRunDnrCleanup
-    ? cleanupStaleManagedDnrRules(
-        options?.dnr ? { dnr: options.dnr } : undefined,
-      ).catch(() => [])
+    ? cleanupStaleManagedDnrRules().catch(() => [])
     : Promise.resolve([]);
 
   return {

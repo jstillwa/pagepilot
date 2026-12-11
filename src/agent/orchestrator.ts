@@ -688,7 +688,6 @@ export function createRpcBrowserDriver(
   };
 
   return {
-    name: 'background-rpc',
     async setSessionMode(mode: AgentMode): Promise<void> {
       const envelope: SessionControlEnvelope = {
         channel: CONTROL_RPC_CHANNEL,
@@ -732,9 +731,6 @@ export function createRpcBrowserDriver(
       options?: ScreenshotOptions,
     ): Promise<ScreenshotResult> {
       return callTool<ScreenshotResult>('capture_view', tabId, options ?? {});
-    },
-    async readDialogEvents(): Promise<[]> {
-      return [];
     },
   };
 }
