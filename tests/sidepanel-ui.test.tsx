@@ -9,9 +9,12 @@ import { SafeMarkdown } from '../entrypoints/sidepanel/components/SafeMarkdown';
 import {
   DISCLOSURE_STORAGE_KEY,
   getDefaultUiSettings,
+  loadMockScriptOverride,
   MOCK_SCRIPT_SESSION_KEY,
+  saveMockScriptOverride,
   saveUiSettings,
   UI_SETTINGS_STORAGE_KEY,
+  validateCustomBaseUrl,
 } from '../entrypoints/sidepanel/storage';
 import {
   AgentOrchestrator,
@@ -1394,5 +1397,579 @@ describe('WS-7 Preact Side Panel UI', () => {
         'Rejected',
       );
     });
+  });
+
+  it('keeps browser listeners stable across tab switches and ignores stale permission checks', async () => {
+    const tab1 = makeTab({ id: 30, url: 'https://first.example/' });
+    const tab2 = makeTab({ id: 31, url: 'https://second.example/' });
+    const mockTabs = createMockTabsApi(tab1);
+    mockTabs.tabsById.set(31, tab2);
+
+    vi.spyOn(fakeBrowser.tabs, 'query').mockImplementation(async () => [tab1]);
+    vi.spyOn(fakeBrowser.tabs, 'get').mockImplementation(mockTabs.api.get);
+    const addActivatedSpy = vi
+      .spyOn(fakeBrowser.tabs.onActivated, 'addListener')
+      .mockImplementation(mockTabs.api.onActivated.addListener);
+    vi.spyOn(fakeBrowser.tabs.onActivated, 'removeListener').mockImplementation(
+      mockTabs.api.onActivated.removeListener,
+    );
+    const addUpdatedSpy = vi
+      .spyOn(fakeBrowser.tabs.onUpdated, 'addListener')
+      .mockImplementation(mockTabs.api.onUpdated.addListener);
+    vi.spyOn(fakeBrowser.tabs.onUpdated, 'removeListener').mockImplementation(
+      mockTabs.api.onUpdated.removeListener,
+    );
+
+    let resolveTab1Perm!: (granted: boolean) => void;
+    const containsSpy = vi.fn(
+      async (perms: Browser.permissions.Permissions) => {
+        if (perms.origins?.[0] === 'https://first.example/*') {
+          return new Promise<boolean>((resolve) => {
+            resolveTab1Perm = resolve;
+          });
+        }
+        return false;
+      },
+    );
+
+    const fakeHostPerms = new HostPermissionManager({
+      permissions: {
+        contains: containsSpy,
+        request: async () => true,
+        remove: async () => true,
+        onRemoved: { addListener: () => {}, removeListener: () => {} },
+      },
+      runtime: { getURL: () => 'chrome-extension://test/' },
+    });
+
+    act(() => {
+      render(
+        <App
+          initialDisclosureAccepted={true}
+          hostPermissions={fakeHostPerms}
+        />,
+        container,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(getByTestId(container, 'active-tab-pill').textContent).toBe(
+        'first.example',
+      );
+      expect(resolveTab1Perm).toBeTypeOf('function');
+    });
+
+    // Switch to tab2 before tab1's permission check settles
+    act(() => {
+      mockTabs.triggerActivated(31);
+    });
+    await vi.waitFor(() => {
+      expect(getByTestId(container, 'active-tab-pill').textContent).toBe(
+        'second.example',
+      );
+      expect(getByTestId(container, 'grant-site-access-btn')).toBeTruthy();
+    });
+
+    // Resolve stale tab1 permission check as granted -> must NOT overwrite tab2
+    await act(async () => {
+      resolveTab1Perm(true);
+      await Promise.resolve();
+    });
+
+    expect(
+      container.querySelector('[data-testid="site-access-granted"]'),
+    ).toBeNull();
+    expect(getByTestId(container, 'grant-site-access-btn')).toBeTruthy();
+
+    // Update tab2 title/URL -> listener count must remain 1 (no thrashing)
+    act(() => {
+      mockTabs.triggerUpdated(
+        makeTab({ id: 31, url: 'https://second.example/next', title: 'Next' }),
+      );
+    });
+    await vi.waitFor(() => {
+      expect(
+        getByTestId(container, 'active-tab-pill').getAttribute('title'),
+      ).toContain('/next');
+    });
+
+    expect(addActivatedSpy).toHaveBeenCalledTimes(1);
+    expect(addUpdatedSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles resume abort before mock load, resume VaultLockedError guidance, and event.remediationHint without unhandled rejections', async () => {
+    const tab = makeTab({ id: 40, url: 'https://resume.example/' });
+    const mockTabs = createMockTabsApi(tab);
+    vi.spyOn(fakeBrowser.tabs, 'query').mockImplementation(mockTabs.api.query);
+    vi.spyOn(fakeBrowser.tabs, 'get').mockImplementation(mockTabs.api.get);
+
+    const idb = createMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb });
+    const vaultStore = new VaultStore();
+    await vaultStore.initializeVault('vault-pass');
+    await vaultStore.lock();
+
+    const driver = createFakeDriver('https://resume.example/', 'Resume');
+    const orchestrator = new AgentOrchestrator({
+      driver,
+      vaultStore,
+      sessionStore,
+      llmClient: createLlmClient(),
+      tabs: mockTabs.api,
+      dnr: {
+        updateSessionRules: async () => {},
+        getSessionRules: async () => [],
+      },
+    });
+
+    await sessionStore.saveCheckpoint({
+      sessionId: 'sess_resume_locked',
+      goal: 'Locked resume test',
+      mode: 'read',
+      status: 'paused',
+      attachedTabIds: [40],
+      activeTabId: 40,
+      hasIncognitoTab: false,
+      turnCount: 1,
+      consecutiveErrors: 0,
+      noEffectByRef: {},
+      messages: [
+        { role: 'system', content: 'System' },
+        { role: 'user', content: 'Locked resume test' },
+      ],
+      messageTurns: [0, 0],
+      receipts: [],
+      createdAt: Date.now() - 1000,
+      updatedAt: Date.now(),
+    });
+
+    act(() => {
+      render(
+        <App
+          initialDisclosureAccepted={true}
+          orchestrator={orchestrator}
+          vaultStore={vaultStore}
+          sessionStore={sessionStore}
+        />,
+        container,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(getByTestId(container, 'resume-session-btn')).toBeTruthy();
+    });
+
+    // Resume against locked vault surfaces VaultLockedError detail
+    clickEl(getByTestId(container, 'resume-session-btn'));
+    await vi.waitFor(() => {
+      const errNotice = getByTestId(container, 'notice-err');
+      expect(errNotice.textContent).toContain('Failed to resume session:');
+      expect(errNotice.textContent).toContain(
+        'Open Settings & Key Vault to configure or unlock credentials.',
+      );
+    });
+
+    // Emit run_error with event.remediationHint (and verify 403 without hint has no regex detail)
+    act(() => {
+      for (const listener of (
+        orchestrator as unknown as {
+          eventListeners: Set<(e: OrchestratorEvent) => void>;
+        }
+      ).eventListeners) {
+        listener({
+          type: 'run_error',
+          sessionId: 'sess-hint',
+          error: 'HTTP 403 Forbidden',
+        });
+        listener({
+          type: 'run_error',
+          sessionId: 'sess-hint',
+          error: 'Origin blocked',
+          remediationHint: 'Use OLLAMA_ORIGINS hint from event',
+        });
+      }
+    });
+
+    await vi.waitFor(() => {
+      const notices = Array.from(
+        container.querySelectorAll('[data-testid="notice-err"]'),
+      );
+      const plain403 = notices.find((n) =>
+        n.textContent?.includes('HTTP 403 Forbidden'),
+      );
+      const withHint = notices.find((n) =>
+        n.textContent?.includes('Origin blocked'),
+      );
+      expect(plain403?.querySelector('.notice-detail')).toBeNull();
+      expect(withHint?.querySelector('.notice-detail')?.textContent).toBe(
+        'Use OLLAMA_ORIGINS hint from event',
+      );
+    });
+
+    // Resume + Stop before mock override finishes loading must not call orchestrator.resume
+    await fakeBrowser.storage.local.set({
+      [UI_SETTINGS_STORAGE_KEY]: {
+        providerId: 'mock',
+        model: 'mock-agent-v1',
+        customBaseUrl: '',
+        domainPolicy: {
+          allowlist: [],
+          blocklist: [],
+          includeDefaultGuardlist: true,
+          guardlistOverrides: [],
+        },
+        maxTurns: 10,
+      },
+    });
+    await sessionStore.saveCheckpoint({
+      sessionId: 'sess_resume_abort_early',
+      goal: 'Abort before resume',
+      mode: 'read',
+      status: 'paused',
+      attachedTabIds: [40],
+      activeTabId: 40,
+      hasIncognitoTab: false,
+      turnCount: 1,
+      consecutiveErrors: 0,
+      noEffectByRef: {},
+      messages: [
+        { role: 'system', content: 'System' },
+        { role: 'user', content: 'Abort before resume' },
+      ],
+      messageTurns: [0, 0],
+      receipts: [],
+      createdAt: Date.now() - 500,
+      updatedAt: Date.now(),
+    });
+
+    let resolveSessionGet!: (val: Record<string, unknown>) => void;
+    const resumeSpy = vi.spyOn(orchestrator, 'resume');
+
+    act(() => {
+      render(null, container);
+      render(
+        <App
+          initialDisclosureAccepted={true}
+          orchestrator={orchestrator}
+          vaultStore={vaultStore}
+          sessionStore={sessionStore}
+        />,
+        container,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(getByTestId(container, 'resume-session-btn')).toBeTruthy();
+    });
+
+    vi.spyOn(fakeBrowser.storage.session, 'get').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSessionGet = resolve;
+        }),
+    );
+
+    clickEl(getByTestId(container, 'resume-session-btn'));
+    await vi.waitFor(() => {
+      expect(getByTestId(container, 'stop-run-btn')).toBeTruthy();
+      expect(resolveSessionGet).toBeTypeOf('function');
+    });
+    clickEl(getByTestId(container, 'stop-run-btn'));
+    await act(async () => {
+      resolveSessionGet({});
+      await Promise.resolve();
+    });
+
+    await vi.waitFor(() => {
+      expect(getByTestId(container, 'notice-warn').textContent).toContain(
+        'USER_ABORTED',
+      );
+    });
+    expect(resumeSpy).not.toHaveBeenCalled();
+  });
+
+  it('prevents unhandled rejections across disclosure, mode change, site permission, and checkpoint discard; preserves session-first mock override', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const tab = makeTab({ id: 50, url: 'https://safe.example/' });
+      const mockTabs = createMockTabsApi(tab);
+      vi.spyOn(fakeBrowser.tabs, 'query').mockImplementation(
+        mockTabs.api.query,
+      );
+      vi.spyOn(fakeBrowser.tabs, 'get').mockImplementation(mockTabs.api.get);
+
+      const localSetSpy = vi
+        .spyOn(fakeBrowser.storage.local, 'set')
+        .mockRejectedValueOnce(new Error('Storage quota error'));
+
+      act(() => {
+        render(<App />, container);
+      });
+      clickEl(getByTestId(container, 'accept-disclosure-btn'));
+      await vi.waitFor(() => {
+        expect(localSetSpy).toHaveBeenCalledTimes(1);
+        expect(getByTestId(container, 'prominent-disclosure')).toBeTruthy();
+      });
+
+      const sessionStore = new AgentSessionStore({
+        indexedDb: createMemoryIdb(),
+      });
+      vi.spyOn(sessionStore, 'deleteCheckpoint').mockRejectedValueOnce(
+        new Error('Delete failed'),
+      );
+      await sessionStore.saveCheckpoint({
+        sessionId: 'sess_discard_err',
+        goal: 'Discard failure test',
+        mode: 'read',
+        status: 'paused',
+        attachedTabIds: [50],
+        activeTabId: 50,
+        hasIncognitoTab: false,
+        turnCount: 1,
+        consecutiveErrors: 0,
+        noEffectByRef: {},
+        messages: [
+          { role: 'system', content: 'System' },
+          { role: 'user', content: 'Discard failure test' },
+        ],
+        messageTurns: [0, 0],
+        receipts: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      const fakeHostPerms = new HostPermissionManager({
+        permissions: {
+          contains: async () => false,
+          request: async () => {
+            throw new Error('Permission dialog failed');
+          },
+          remove: async () => true,
+          onRemoved: { addListener: () => {}, removeListener: () => {} },
+        },
+        runtime: { getURL: () => 'chrome-extension://test/' },
+      });
+
+      const orchestrator = new AgentOrchestrator({
+        driver: createFakeDriver(),
+        tabs: mockTabs.api,
+        sessionStore,
+        llmClient: createLlmClient(),
+        dnr: {
+          updateSessionRules: async () => {},
+          getSessionRules: async () => [],
+        },
+      });
+      vi.spyOn(orchestrator, 'setMode').mockRejectedValueOnce(
+        new Error('Mode sync failed'),
+      );
+
+      await fakeBrowser.storage.local.set({
+        [UI_SETTINGS_STORAGE_KEY]: {
+          ...getDefaultUiSettings(),
+          providerId: 'mock',
+          model: 'mock-agent-v1',
+        },
+      });
+      await fakeBrowser.storage.session.set({
+        [MOCK_SCRIPT_SESSION_KEY]: {
+          turns: [
+            {
+              textChunks: ['Slow ', 'Stream'],
+              chunkDelayMs: 400,
+              finishReason: 'stop',
+            },
+          ],
+        },
+      });
+
+      act(() => {
+        render(null, container);
+        render(
+          <App
+            initialDisclosureAccepted={true}
+            orchestrator={orchestrator}
+            sessionStore={sessionStore}
+            hostPermissions={fakeHostPerms}
+          />,
+          container,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(getByTestId(container, 'resume-banner')).toBeTruthy();
+        expect(getByTestId(container, 'grant-site-access-btn')).toBeTruthy();
+      });
+
+      // Discard checkpoint rejection handled
+      const discardBtn = Array.from(
+        getByTestId(container, 'resume-banner').querySelectorAll('button'),
+      ).find((b) => b.textContent === 'Discard');
+      if (discardBtn) clickEl(discardBtn);
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('[data-testid="resume-banner"]'),
+        ).toBeNull();
+      });
+
+      // Site permission rejection handled
+      clickEl(getByTestId(container, 'grant-site-access-btn'));
+      await vi.waitFor(() => {
+        expect(
+          getByTestId(container, 'permission-notice').textContent,
+        ).toContain('Permission dialog failed');
+      });
+
+      // Mode change rejection while running handled
+      setInputValue(
+        getByTestId(container, 'goal-input') as HTMLTextAreaElement,
+        'Run and switch mode',
+      );
+      clickEl(getByTestId(container, 'run-goal-btn'));
+      await vi.waitFor(() => {
+        expect(getByTestId(container, 'stop-run-btn')).toBeTruthy();
+      });
+      clickEl(getByTestId(container, 'mode-act-btn'));
+      await vi.waitFor(() => {
+        expect(getByTestId(container, 'notice-err').textContent).toContain(
+          'Mode sync failed',
+        );
+      });
+      clickEl(getByTestId(container, 'stop-run-btn'));
+      await vi.waitFor(() => {
+        expect(getByTestId(container, 'run-goal-btn')).toBeTruthy();
+      });
+
+      // saveUiSettings normalizes customBaseUrl with single parse
+      const saved = await saveUiSettings({
+        ...getDefaultUiSettings(),
+        customBaseUrl: 'https://api.example.com/v1/',
+      });
+      expect(saved.customBaseUrl).toBe('https://api.example.com/v1');
+
+      // loadMockScriptOverride reads browser.storage.session first, falling back to memory only when absent
+      const sessionScript = {
+        turns: [{ text: 'from session', finishReason: 'stop' as const }],
+      };
+      await fakeBrowser.storage.session.set({
+        [MOCK_SCRIPT_SESSION_KEY]: sessionScript,
+      });
+      expect(await loadMockScriptOverride()).toEqual(sessionScript);
+
+      const origSession = fakeBrowser.storage.session;
+      Object.defineProperty(fakeBrowser.storage, 'session', {
+        value: undefined,
+        configurable: true,
+      });
+      try {
+        const memoryScript = {
+          turns: [{ text: 'from memory', finishReason: 'stop' as const }],
+        };
+        await saveMockScriptOverride(memoryScript);
+        expect(await loadMockScriptOverride()).toEqual(memoryScript);
+        await saveMockScriptOverride(null);
+        expect(await loadMockScriptOverride()).toBeUndefined();
+      } finally {
+        Object.defineProperty(fakeBrowser.storage, 'session', {
+          value: origSession,
+          configurable: true,
+        });
+      }
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('rejects API keys/secrets embedded in customBaseUrl hostname or path and fails closed when checking vaultStore', async () => {
+    expect(() =>
+      validateCustomBaseUrl(
+        'https://syntheticopaque12345.example.net/v1',
+        'syntheticopaque12345',
+      ),
+    ).toThrow(/API key or secret/i);
+
+    expect(() =>
+      validateCustomBaseUrl(
+        'https://SUB-SYNTHETICOPAQUE12345.example.net/v1',
+        'syntheticopaque12345',
+      ),
+    ).toThrow(/API key or secret/i);
+
+    expect(() =>
+      validateCustomBaseUrl('https://k9.example.net/v1', ['other', 'k9']),
+    ).toThrow(/API key or secret/i);
+
+    await expect(
+      saveUiSettings(
+        {
+          ...getDefaultUiSettings(),
+          customBaseUrl: 'https://syntheticopaque12345.example.net/v1',
+        },
+        { apiKey: 'syntheticopaque12345' },
+      ),
+    ).rejects.toThrow(/API key or secret/i);
+
+    await expect(
+      saveUiSettings(
+        {
+          ...getDefaultUiSettings(),
+          customBaseUrl: 'https://api.example.net/v1/existing-vault-secret-123',
+        },
+        { apiKeys: ['existing-vault-secret-123'] },
+      ),
+    ).rejects.toThrow(/API key or secret/i);
+
+    const vaultStore = new VaultStore();
+    await vaultStore.initializeVault('vault-pass-check');
+    await vaultStore.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'existing-vault-secret-123',
+    });
+
+    await expect(
+      saveUiSettings(
+        {
+          ...getDefaultUiSettings(),
+          customBaseUrl: 'https://existing-vault-secret-123.example.net/v1',
+        },
+        { vaultStore },
+      ),
+    ).rejects.toThrow(/API key or secret/i);
+
+    await vaultStore.lock();
+    await expect(
+      saveUiSettings(
+        {
+          ...getDefaultUiSettings(),
+          customBaseUrl: 'https://api.example.net/v1',
+        },
+        { vaultStore },
+      ),
+    ).rejects.toThrow(/Unlock the key vault/i);
+
+    const uninitializedVault = new VaultStore();
+    await expect(
+      saveUiSettings(
+        {
+          ...getDefaultUiSettings(),
+          customBaseUrl: 'https://api.example.net/v1',
+        },
+        {
+          vaultStore: uninitializedVault,
+          requireUnlockedForCustomBaseUrl: true,
+        },
+      ),
+    ).rejects.toThrow(/Unlock the key vault/i);
+
+    const stored = await fakeBrowser.storage.local.get(UI_SETTINGS_STORAGE_KEY);
+    expect(stored[UI_SETTINGS_STORAGE_KEY]).toBeUndefined();
   });
 });

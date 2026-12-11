@@ -1,21 +1,25 @@
 import { browser } from 'wxt/browser';
-import { type MockScript, validateProviderUrl } from '../../src/llm/types';
+import {
+  isValidMockScript,
+  type MockScript,
+  validateProviderUrl,
+} from '../../src/llm/types';
 import {
   getProviderProfile,
   isProviderId,
-  normalizeProviderBaseUrl,
   type ProviderId,
 } from '../../src/providers/registry';
 import type { DomainPolicyConfig } from '../../src/safety/domain-policy';
+import { isPlainObject } from '../../src/shared/guards';
+import {
+  VaultLockedError,
+  type VaultStatus,
+  type VaultStore,
+} from '../../src/vault/vault-store';
 
 export const DISCLOSURE_STORAGE_KEY = 'byok_disclosure_accepted_v1';
 export const UI_SETTINGS_STORAGE_KEY = 'byok_ui_settings_v1';
 export const MOCK_SCRIPT_SESSION_KEY = 'byok_mock_script_override';
-
-export interface DisclosureRecord {
-  readonly accepted: boolean;
-  readonly acceptedAt: number;
-}
 
 export interface SidePanelUiSettings {
   readonly providerId: ProviderId;
@@ -25,13 +29,10 @@ export interface SidePanelUiSettings {
   readonly maxTurns: number;
 }
 
-export interface StorageAreaGetterSetter {
-  get(
-    keys?: string | string[] | Record<string, unknown> | null,
-  ): Promise<Record<string, unknown>>;
-  set(items: Record<string, unknown>): Promise<void>;
-  remove?(keys: string | string[]): Promise<void>;
-}
+// Re-export for SettingsDrawer until W3-B migrates its import to src/llm/types.
+export { isValidMockScript };
+
+let memoryMockScriptOverride: MockScript | undefined;
 
 export function getDefaultUiSettings(): SidePanelUiSettings {
   const defaultProvider: ProviderId = 'openai-responses';
@@ -59,73 +60,163 @@ function normalizeStringArray(raw: unknown): string[] {
 }
 
 export function parseDomainListText(raw: string): string[] {
-  return raw
-    .split(/[\n,]+/)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
+  return normalizeStringArray(raw.split(/[\n,]+/));
 }
 
 export function formatDomainListText(entries?: readonly string[]): string {
-  if (!entries || entries.length === 0) return '';
-  return entries.join('\n');
+  return entries?.join('\n') ?? '';
+}
+
+export interface SaveUiSettingsOptions {
+  readonly apiKey?: string;
+  readonly apiKeys?: readonly string[];
+  readonly vaultStore?: VaultStore;
+  readonly requireUnlockedForCustomBaseUrl?: boolean;
+}
+
+function decodeURIComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function collectNonEmptySecrets(
+  apiKeyOrKeys?: string | readonly string[],
+): string[] {
+  const rawList = Array.isArray(apiKeyOrKeys)
+    ? apiKeyOrKeys
+    : typeof apiKeyOrKeys === 'string'
+      ? [apiKeyOrKeys]
+      : [];
+  const unique = new Set<string>();
+  for (const item of rawList) {
+    if (typeof item === 'string' && item.trim().length > 0) {
+      unique.add(item);
+    }
+  }
+  return [...unique];
+}
+
+function urlContainsSecret(parsed: URL, secret: string): boolean {
+  const lowerSecret = secret.toLowerCase();
+  const lowerHost = parsed.hostname.toLowerCase();
+  const hostLabels = lowerHost.split('.').filter(Boolean);
+  if (
+    hostLabels.includes(lowerSecret) ||
+    (secret.length >= 3 && lowerHost.includes(lowerSecret))
+  ) {
+    return true;
+  }
+
+  for (const rawCred of [parsed.username, parsed.password]) {
+    if (!rawCred) continue;
+    if (
+      rawCred === secret ||
+      decodeURIComponentSafe(rawCred) === secret ||
+      (secret.length >= 3 &&
+        (rawCred.includes(secret) ||
+          decodeURIComponentSafe(rawCred).includes(secret)))
+    ) {
+      return true;
+    }
+  }
+
+  for (const val of parsed.searchParams.values()) {
+    if (val === secret || (secret.length >= 3 && val.includes(secret))) {
+      return true;
+    }
+  }
+
+  const hashValue = parsed.hash.startsWith('#')
+    ? parsed.hash.slice(1)
+    : parsed.hash;
+  if (hashValue === secret || decodeURIComponentSafe(hashValue) === secret) {
+    return true;
+  }
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  for (const seg of segments) {
+    if (seg === secret || decodeURIComponentSafe(seg) === secret) {
+      return true;
+    }
+  }
+
+  if (secret.length >= 3) {
+    const encodedSecret = encodeURIComponent(secret);
+    const haystack = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    const decodedHaystack = decodeURIComponentSafe(haystack);
+    if (
+      haystack.includes(secret) ||
+      haystack.includes(encodedSecret) ||
+      decodedHaystack.includes(secret)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**
  * Validates and normalizes a user-configured provider base URL before it is
  * persisted to browser.storage.local (INV-004). Rejects embedded credentials,
- * secret-bearing query params, disallowed schemes, or URLs containing apiKey.
+ * secret-bearing query params, disallowed schemes, or URLs containing any
+ * provided API key/secret in hostname, credentials, path, query, or hash.
  */
-export function validateCustomBaseUrl(rawUrl: string, apiKey?: string): string {
+export function validateCustomBaseUrl(
+  rawUrl: string,
+  apiKeyOrKeys?: string | readonly string[],
+): string {
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0) {
     return '';
   }
-  validateProviderUrl(trimmed, apiKey);
-  return normalizeProviderBaseUrl(trimmed);
+  const secrets = collectNonEmptySecrets(apiKeyOrKeys);
+  const parsed = validateProviderUrl(trimmed);
+  for (const secret of secrets) {
+    if (urlContainsSecret(parsed, secret)) {
+      throw new Error(
+        'Provider URL must not embed an API key or secret in hostname, path, query, or hash.',
+      );
+    }
+  }
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${normalizedPath}`;
 }
 
 function sanitizeUiSettings(
   raw: unknown,
-  options: { strictBaseUrl?: boolean; apiKey?: string } = {},
+  options: { strictBaseUrl?: boolean; apiKeys?: readonly string[] } = {},
 ): SidePanelUiSettings {
   const defaults = getDefaultUiSettings();
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+  if (!isPlainObject(raw)) {
     return defaults;
   }
-  const obj = raw as Record<string, unknown>;
   const providerId: ProviderId =
-    typeof obj.providerId === 'string' && isProviderId(obj.providerId)
-      ? obj.providerId
+    typeof raw.providerId === 'string' && isProviderId(raw.providerId)
+      ? raw.providerId
       : defaults.providerId;
   const profile = getProviderProfile(providerId);
 
   const model =
-    typeof obj.model === 'string' && obj.model.trim().length > 0
-      ? obj.model.trim()
+    typeof raw.model === 'string' && raw.model.trim().length > 0
+      ? raw.model.trim()
       : profile.defaultModel;
 
   const rawBaseUrl =
-    typeof obj.customBaseUrl === 'string' ? obj.customBaseUrl.trim() : '';
+    typeof raw.customBaseUrl === 'string' ? raw.customBaseUrl.trim() : '';
   let customBaseUrl = '';
   if (rawBaseUrl.length > 0) {
-    if (options.strictBaseUrl) {
-      customBaseUrl = validateCustomBaseUrl(rawBaseUrl, options.apiKey);
-    } else {
-      try {
-        customBaseUrl = validateCustomBaseUrl(rawBaseUrl, options.apiKey);
-      } catch {
-        customBaseUrl = '';
-      }
+    try {
+      customBaseUrl = validateCustomBaseUrl(rawBaseUrl, options.apiKeys);
+    } catch (err) {
+      if (options.strictBaseUrl) throw err;
     }
   }
 
-  const rawPolicy =
-    obj.domainPolicy &&
-    typeof obj.domainPolicy === 'object' &&
-    !Array.isArray(obj.domainPolicy)
-      ? (obj.domainPolicy as Record<string, unknown>)
-      : {};
-
+  const rawPolicy = isPlainObject(raw.domainPolicy) ? raw.domainPolicy : {};
   const domainPolicy: DomainPolicyConfig = {
     allowlist: normalizeStringArray(rawPolicy.allowlist),
     blocklist: normalizeStringArray(rawPolicy.blocklist),
@@ -134,11 +225,11 @@ function sanitizeUiSettings(
   };
 
   const maxTurns =
-    typeof obj.maxTurns === 'number' &&
-    Number.isInteger(obj.maxTurns) &&
-    obj.maxTurns >= 1 &&
-    obj.maxTurns <= 100
-      ? obj.maxTurns
+    typeof raw.maxTurns === 'number' &&
+    Number.isInteger(raw.maxTurns) &&
+    raw.maxTurns >= 1 &&
+    raw.maxTurns <= 100
+      ? raw.maxTurns
       : defaults.maxTurns;
 
   return {
@@ -150,39 +241,28 @@ function sanitizeUiSettings(
   };
 }
 
-export async function loadDisclosureAccepted(
-  storage: StorageAreaGetterSetter = browser.storage.local,
-): Promise<boolean> {
+export async function loadDisclosureAccepted(): Promise<boolean> {
   try {
-    const res = await storage.get(DISCLOSURE_STORAGE_KEY);
+    const res = await browser.storage.local.get(DISCLOSURE_STORAGE_KEY);
     const record = res[DISCLOSURE_STORAGE_KEY];
-    return Boolean(
-      record &&
-        typeof record === 'object' &&
-        (record as Partial<DisclosureRecord>).accepted === true,
-    );
+    return isPlainObject(record) && record.accepted === true;
   } catch {
     return false;
   }
 }
 
-export async function saveDisclosureAccepted(
-  accepted: boolean,
-  storage: StorageAreaGetterSetter = browser.storage.local,
-): Promise<void> {
-  await storage.set({
+export async function saveDisclosureAccepted(accepted: boolean): Promise<void> {
+  await browser.storage.local.set({
     [DISCLOSURE_STORAGE_KEY]: {
       accepted,
       acceptedAt: Date.now(),
-    } satisfies DisclosureRecord,
+    },
   });
 }
 
-export async function loadUiSettings(
-  storage: StorageAreaGetterSetter = browser.storage.local,
-): Promise<SidePanelUiSettings> {
+export async function loadUiSettings(): Promise<SidePanelUiSettings> {
   try {
-    const res = await storage.get(UI_SETTINGS_STORAGE_KEY);
+    const res = await browser.storage.local.get(UI_SETTINGS_STORAGE_KEY);
     return sanitizeUiSettings(res[UI_SETTINGS_STORAGE_KEY], {
       strictBaseUrl: false,
     });
@@ -191,32 +271,66 @@ export async function loadUiSettings(
   }
 }
 
+async function resolveSecretCheckKeys(
+  customBaseUrl: string,
+  options: SaveUiSettingsOptions,
+): Promise<string[]> {
+  const secrets = collectNonEmptySecrets([
+    ...(options.apiKey ? [options.apiKey] : []),
+    ...(options.apiKeys ?? []),
+  ]);
+  if (customBaseUrl.trim().length === 0 || !options.vaultStore) {
+    return secrets;
+  }
+
+  const status = await options.vaultStore.getStatus();
+  if (status.locked) {
+    if (
+      options.requireUnlockedForCustomBaseUrl ||
+      (status.mode === 'vault' && status.initialized)
+    ) {
+      throw new VaultLockedError(
+        'Unlock the key vault before saving a custom base URL so stored API keys can be checked.',
+      );
+    }
+    return secrets;
+  }
+
+  for (const pid of status.providerIds) {
+    const cred = await options.vaultStore.getCredential(pid);
+    if (!cred) continue;
+    if (cred.apiKey) secrets.push(cred.apiKey);
+    if (cred.headers) {
+      for (const val of Object.values(cred.headers)) {
+        if (val) secrets.push(val);
+      }
+    }
+  }
+  return collectNonEmptySecrets(secrets);
+}
+
 export async function saveUiSettings(
   settings: SidePanelUiSettings,
-  storage: StorageAreaGetterSetter = browser.storage.local,
-  options: { apiKey?: string } = {},
+  options: SaveUiSettingsOptions = {},
 ): Promise<SidePanelUiSettings> {
+  const rawBaseUrl =
+    typeof settings.customBaseUrl === 'string' ? settings.customBaseUrl : '';
+  const apiKeys = await resolveSecretCheckKeys(rawBaseUrl, options);
   const sanitized = sanitizeUiSettings(settings, {
     strictBaseUrl: true,
-    apiKey: options.apiKey,
+    apiKeys,
   });
-  await storage.set({ [UI_SETTINGS_STORAGE_KEY]: sanitized });
+  await browser.storage.local.set({ [UI_SETTINGS_STORAGE_KEY]: sanitized });
   return sanitized;
 }
 
-export function isValidMockScript(value: unknown): value is MockScript {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
+export async function loadMockScriptOverride(): Promise<
+  MockScript | undefined
+> {
+  const sessionStorage = browser.storage?.session;
+  if (!sessionStorage) {
+    return memoryMockScriptOverride;
   }
-  const obj = value as Record<string, unknown>;
-  return Array.isArray(obj.turns) && obj.turns.length > 0;
-}
-
-export async function loadMockScriptOverride(
-  sessionStorage: StorageAreaGetterSetter | undefined = browser.storage
-    ?.session,
-): Promise<MockScript | undefined> {
-  if (!sessionStorage) return undefined;
   try {
     const res = await sessionStorage.get(MOCK_SCRIPT_SESSION_KEY);
     const candidate = res[MOCK_SCRIPT_SESSION_KEY];
@@ -228,13 +342,48 @@ export async function loadMockScriptOverride(
 
 export async function saveMockScriptOverride(
   script: MockScript | null,
-  sessionStorage: StorageAreaGetterSetter | undefined = browser.storage
-    ?.session,
 ): Promise<void> {
-  if (!sessionStorage) return;
+  const sessionStorage = browser.storage?.session;
+  if (!sessionStorage) {
+    memoryMockScriptOverride = script ?? undefined;
+    return;
+  }
   if (!script) {
     await sessionStorage.remove?.(MOCK_SCRIPT_SESSION_KEY);
     return;
   }
   await sessionStorage.set({ [MOCK_SCRIPT_SESSION_KEY]: script });
+}
+
+export interface PanelState {
+  settings: SidePanelUiSettings;
+  vaultStatus: VaultStatus | null;
+  mockOverride?: MockScript;
+  mockText: string;
+}
+
+export function createDefaultPanelState(): PanelState {
+  return { settings: getDefaultUiSettings(), vaultStatus: null, mockText: '' };
+}
+
+export async function loadInitialSidePanelState(
+  vaultStore: VaultStore,
+  initialDisclosureAccepted?: boolean,
+): Promise<PanelState & { disclosureAccepted: boolean }> {
+  const [disclosureAccepted, settings, mockOverride, vaultStatus] =
+    await Promise.all([
+      initialDisclosureAccepted !== undefined
+        ? Promise.resolve(initialDisclosureAccepted)
+        : loadDisclosureAccepted(),
+      loadUiSettings(),
+      loadMockScriptOverride(),
+      vaultStore.getStatus().catch(() => null),
+    ]);
+  return {
+    disclosureAccepted,
+    settings,
+    vaultStatus,
+    mockOverride,
+    mockText: mockOverride ? JSON.stringify(mockOverride, null, 2) : '',
+  };
 }
