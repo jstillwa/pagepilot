@@ -2849,4 +2849,112 @@ describe('WS-6 Compiled tool registry & orchestrator integration (INV-002, INV-0
       response: '[User reply hidden]',
     });
   });
+
+  it('INV-004: fails closed (complete === false) when getCredential throws transient/unexpected error', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const vaultStore = new VaultStore();
+    await vaultStore.initializeVault('vault-pass-read-err');
+    await vaultStore.setCredential({
+      providerId: 'openai-responses',
+      apiKey: 'opaque-initial-key-0003',
+    });
+
+    const origGetCredential = vaultStore.getCredential.bind(vaultStore);
+    vi.spyOn(vaultStore, 'getCredential').mockImplementation(async (id) => {
+      if (id === 'anthropic') {
+        throw new Error('storage read unavailable');
+      }
+      return origGetCredential(id);
+    });
+
+    const { initializeRunStateAndTarget } = await import(
+      '../src/agent/rpc-driver'
+    );
+    const { PromptFramer } = await import('../src/safety/prompt-framing');
+    const { runState } = await initializeRunStateAndTarget({
+      sessionId: 'sess-direct-complete-check',
+      mode: 'read',
+      domainPolicy: {},
+      promptFramer: new PromptFramer(),
+      customDriver: driver,
+      vaultStore,
+      options: { providerId: 'openai-responses' },
+      setRun: () => {},
+    });
+    const secretState = await runState.getActiveSecrets();
+    expect(secretState.complete).toBe(false);
+
+    const opaqueB = 'opaque-unreadable-b-5544';
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const events: OrchestratorEvent[] = [];
+
+    const orch = new AgentOrchestrator({
+      driver,
+      vaultStore,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          seenRequests.push(structuredClone(req));
+          return baseClient.stream({
+            ...req,
+            target: {
+              wire: 'mock',
+              baseUrl: '',
+              model: 'mock-model',
+              providerId: 'mock',
+            },
+          });
+        }),
+        complete: baseClient.complete,
+      },
+      onHitlRequest: async () => ({
+        approved: true,
+        userResponse: opaqueB,
+      }),
+      onEvent: (e) => events.push(e),
+    });
+
+    const res = await orch.run({
+      sessionId: 'sess-transient-vault-err',
+      goal: 'Fail closed on unexpected getCredential rejection',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'openai-responses',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'u1', name: 'ask_user', arguments: { prompt: 'Secret?' } },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    const serializedEvents = JSON.stringify(events);
+    const serializedReceipts = JSON.stringify(res.receipts);
+    const serializedRequestMessages = JSON.stringify(
+      seenRequests.map((r) => r.messages),
+    );
+    const serializedCheckpoint = JSON.stringify(
+      await sessionStore.loadCheckpoint('sess-transient-vault-err'),
+    );
+
+    expect(serializedEvents).not.toContain(opaqueB);
+    expect(serializedReceipts).not.toContain(opaqueB);
+    expect(serializedRequestMessages).not.toContain(opaqueB);
+    expect(serializedCheckpoint).not.toContain(opaqueB);
+    expect(serializedRequestMessages).toContain(
+      'withheld because vault is locked',
+    );
+  });
 });

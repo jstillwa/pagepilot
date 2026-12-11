@@ -151,6 +151,7 @@ async function collectAllVaultSecrets(
   vaultStore: VaultStore,
 ): Promise<{ secrets: string[]; complete: boolean }> {
   const secrets = new Set<string>();
+  let complete = true;
   for (const id of PROVIDER_IDS) {
     try {
       const cred = await vaultStore.getCredential(id);
@@ -165,13 +166,13 @@ async function collectAllVaultSecrets(
         secrets.add(s);
       }
     } catch (err) {
-      if (err instanceof VaultLockedError)
-        return { secrets: [...secrets], complete: false };
       if (err instanceof VaultUninitializedError)
         return { secrets: [...secrets], complete: true };
+      complete = false;
+      if (err instanceof VaultLockedError) break;
     }
   }
-  return { secrets: [...secrets], complete: true };
+  return { secrets: [...secrets], complete };
 }
 
 export async function initializeRunStateAndTarget(params: {
