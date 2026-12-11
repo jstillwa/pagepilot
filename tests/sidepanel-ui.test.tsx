@@ -1972,4 +1972,333 @@ describe('WS-7 Preact Side Panel UI', () => {
     const stored = await fakeBrowser.storage.local.get(UI_SETTINGS_STORAGE_KEY);
     expect(stored[UI_SETTINGS_STORAGE_KEY]).toBeUndefined();
   });
+
+  it('unmount-gates SettingsDrawer secrets, forwards vaultHeadingRef, fixes VaultSection mode bugs, and hardens Provider/Ollama/Mock helpers', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const mockTabs = createMockTabsApi(makeTab({ id: 60 }));
+      vi.spyOn(fakeBrowser.tabs, 'query').mockImplementation(
+        mockTabs.api.query,
+      );
+      vi.spyOn(fakeBrowser.tabs, 'get').mockImplementation(mockTabs.api.get);
+      vi.spyOn(fakeBrowser.storage.local, 'setAccessLevel').mockResolvedValue(
+        undefined,
+      );
+
+      const permReqSpy = vi.fn(async () => true);
+      const fakeHostPerms = new HostPermissionManager({
+        permissions: {
+          contains: async () => false,
+          request: permReqSpy,
+          remove: async () => true,
+          onRemoved: { addListener: () => {}, removeListener: () => {} },
+        },
+        runtime: { getURL: () => 'chrome-extension://test/' },
+      });
+      const installRuleSpy = vi.fn();
+      fakeHostPerms.installOllamaOriginStripRule = installRuleSpy;
+
+      const vaultStore = new VaultStore();
+      act(() => {
+        render(
+          <App
+            initialDisclosureAccepted={true}
+            vaultStore={vaultStore}
+            hostPermissions={fakeHostPerms}
+          />,
+          container,
+        );
+      });
+
+      // 1. Open via vault-status-btn -> forwards vaultHeadingRef and focuses API Key Vault heading
+      clickEl(getByTestId(container, 'vault-status-btn'));
+      await vi.waitFor(() => {
+        const heading = Array.from(
+          getByTestId(container, 'settings-drawer').querySelectorAll('h3'),
+        ).find((el) => el.textContent?.includes('API Key Vault'));
+        expect(heading).toBeTruthy();
+        expect(document.activeElement).toBe(heading);
+        expect(getByTestId(container, 'vault-passphrase-input')).toBeTruthy();
+      });
+
+      // Type secrets into drawer inputs, close via Escape, reopen -> inputs must be wiped (INV-004 unmount gate)
+      setInputValue(
+        getByTestId(container, 'api-key-input') as HTMLInputElement,
+        'sk-wiped-on-close',
+      );
+      setInputValue(
+        getByTestId(container, 'vault-passphrase-input') as HTMLInputElement,
+        'pass-wiped-on-close',
+      );
+      setInputValue(
+        getByTestId(container, 'vault-passphrase-confirm') as HTMLInputElement,
+        'pass-wiped-on-close',
+      );
+      act(() => {
+        document.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+        );
+      });
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('[data-testid="settings-drawer"]'),
+        ).toBeNull();
+      });
+
+      clickEl(getByTestId(container, 'open-settings-btn'));
+      await vi.waitFor(() => {
+        expect(
+          (getByTestId(container, 'api-key-input') as HTMLInputElement).value,
+        ).toBe('');
+        expect(
+          (getByTestId(container, 'vault-passphrase-input') as HTMLInputElement)
+            .value,
+        ).toBe('');
+        expect(
+          (
+            getByTestId(
+              container,
+              'vault-passphrase-confirm',
+            ) as HTMLInputElement
+          ).value,
+        ).toBe('');
+      });
+
+      // 2. Initialize vault & verify vault -> vault does NOT raise ghost passphrase error
+      setInputValue(
+        getByTestId(container, 'vault-passphrase-input') as HTMLInputElement,
+        'vault-secret-pass',
+      );
+      setInputValue(
+        getByTestId(container, 'vault-passphrase-confirm') as HTMLInputElement,
+        'vault-secret-pass',
+      );
+      clickEl(getByTestId(container, 'vault-init-btn'));
+      await vi.waitFor(() => {
+        expect(getByTestId(container, 'vault-lock-btn')).toBeTruthy();
+      });
+
+      clickEl(getByTestId(container, 'vault-apply-mode-btn'));
+      await vi.waitFor(() => {
+        const fb = getByTestId(container, 'settings-feedback');
+        expect(fb.getAttribute('role')).toBe('status');
+        expect(fb.textContent).toContain('already "vault"');
+      });
+
+      // 3. Confirmation bypass prevention & false-green convenience badge fix
+      setSelectValue(
+        getByTestId(container, 'vault-mode-select') as HTMLSelectElement,
+        'convenience',
+      );
+      await vi.waitFor(() => {
+        expect(getByTestId(container, 'vault-convenience-optin')).toBeTruthy();
+      });
+      clickEl(getByTestId(container, 'vault-convenience-optin'));
+      expect(
+        (getByTestId(container, 'vault-convenience-optin') as HTMLInputElement)
+          .checked,
+      ).toBe(true);
+
+      // Switching away and back must reset convenienceOptIn
+      setSelectValue(
+        getByTestId(container, 'vault-mode-select') as HTMLSelectElement,
+        'session',
+      );
+      setSelectValue(
+        getByTestId(container, 'vault-mode-select') as HTMLSelectElement,
+        'convenience',
+      );
+      expect(
+        (getByTestId(container, 'vault-convenience-optin') as HTMLInputElement)
+          .checked,
+      ).toBe(false);
+      clickEl(getByTestId(container, 'vault-apply-mode-btn'));
+      await vi.waitFor(() => {
+        expect(
+          getByTestId(container, 'settings-feedback').getAttribute('role'),
+        ).toBe('alert');
+      });
+
+      clickEl(getByTestId(container, 'vault-convenience-optin'));
+      clickEl(getByTestId(container, 'vault-apply-mode-btn'));
+      await vi.waitFor(() => {
+        const badge = getByTestId(container, 'vault-status-badge');
+        expect(badge.textContent).toBe('Unencrypted');
+        expect(badge.className).toContain('badge-warn');
+        expect(badge.className).not.toContain('badge-ok');
+      });
+
+      // Returning to vault rejects mismatched passphrase confirmation
+      setSelectValue(
+        getByTestId(container, 'vault-mode-select') as HTMLSelectElement,
+        'vault',
+      );
+      setInputValue(
+        getByTestId(
+          container,
+          'vault-mode-passphrase-input',
+        ) as HTMLInputElement,
+        'pass-one',
+      );
+      setInputValue(
+        getByTestId(
+          container,
+          'vault-mode-passphrase-confirm',
+        ) as HTMLInputElement,
+        'pass-two',
+      );
+      clickEl(getByTestId(container, 'vault-apply-mode-btn'));
+      await vi.waitFor(() => {
+        expect(getByTestId(container, 'settings-feedback').textContent).toMatch(
+          /Passphrases do not match/i,
+        );
+      });
+
+      // Return to vault properly and store a credential
+      setInputValue(
+        getByTestId(
+          container,
+          'vault-mode-passphrase-confirm',
+        ) as HTMLInputElement,
+        'pass-one',
+      );
+      clickEl(getByTestId(container, 'vault-apply-mode-btn'));
+      await vi.waitFor(() => {
+        expect(
+          getByTestId(container, 'vault-status-summary').textContent,
+        ).toContain('Mode: vault');
+      });
+
+      await vaultStore.setCredential({
+        providerId: 'openai-responses',
+        apiKey: 'sk-vault-stored-777',
+      });
+
+      // 4. Saving customBaseUrl with blank apiKeyInput checks unlocked vault keys & fails closed when locked
+      setInputValue(
+        getByTestId(container, 'base-url-input') as HTMLInputElement,
+        'https://sk-vault-stored-777.example.net/v1',
+      );
+      clickEl(getByTestId(container, 'save-provider-btn'));
+      await vi.waitFor(() => {
+        expect(getByTestId(container, 'settings-feedback').textContent).toMatch(
+          /API key or secret/i,
+        );
+      });
+
+      await vaultStore.lock();
+      setInputValue(
+        getByTestId(container, 'base-url-input') as HTMLInputElement,
+        'https://custom-endpoint.example.net/v1',
+      );
+      clickEl(getByTestId(container, 'save-provider-btn'));
+      await vi.waitFor(() => {
+        expect(getByTestId(container, 'settings-feedback').textContent).toMatch(
+          /Unlock the key vault/i,
+        );
+      });
+      const savedDuringLock = await fakeBrowser.storage.local.get(
+        UI_SETTINGS_STORAGE_KEY,
+      );
+      expect(
+        (savedDuringLock[UI_SETTINGS_STORAGE_KEY] as { customBaseUrl?: string })
+          ?.customBaseUrl,
+      ).toBeFalsy();
+
+      // 5. OllamaOriginHelper validates URL before calling hostPermissions + cleans up copy timer
+      setSelectValue(
+        getByTestId(container, 'provider-select') as HTMLSelectElement,
+        'ollama',
+      );
+      await vi.waitFor(() => {
+        expect(getByTestId(container, 'ollama-helper')).toBeTruthy();
+      });
+      setInputValue(
+        getByTestId(container, 'base-url-input') as HTMLInputElement,
+        'http://127.0.0.1:11434/v1?api_key=leak-query',
+      );
+      clickEl(getByTestId(container, 'install-ollama-dnr-btn'));
+      await vi.waitFor(() => {
+        expect(
+          getByTestId(container, 'ollama-rule-status').textContent,
+        ).toMatch(/sensitive query parameter/i);
+      });
+      expect(permReqSpy).not.toHaveBeenCalled();
+      expect(installRuleSpy).not.toHaveBeenCalled();
+
+      const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: vi.fn(async () => {}) },
+        configurable: true,
+      });
+      clickEl(getByTestId(container, 'copy-ollama-origins-btn'));
+      await vi.waitFor(() => {
+        expect(
+          getByTestId(container, 'copy-ollama-origins-btn').textContent,
+        ).toBe('Copied!');
+      });
+
+      // 6. MockScriptHelper reads/writes storage.ts directly without prop mirroring
+      setSelectValue(
+        getByTestId(container, 'provider-select') as HTMLSelectElement,
+        'mock',
+      );
+      await vi.waitFor(() => {
+        expect(getByTestId(container, 'mock-script-helper')).toBeTruthy();
+      });
+      // Switching off ollama unmounted OllamaOriginHelper and cleared its copy timer
+      expect(clearTimeoutSpy).toHaveBeenCalled();
+
+      const customMock = {
+        turns: [{ text: 'Saved directly', finishReason: 'stop' }],
+      };
+      setInputValue(
+        getByTestId(container, 'mock-script-input') as HTMLTextAreaElement,
+        JSON.stringify(customMock),
+      );
+      clickEl(getByTestId(container, 'save-mock-script-btn'));
+      await vi.waitFor(async () => {
+        const storedSession = await fakeBrowser.storage.session.get(
+          MOCK_SCRIPT_SESSION_KEY,
+        );
+        expect(storedSession[MOCK_SCRIPT_SESSION_KEY]).toEqual(customMock);
+      });
+
+      setInputValue(
+        getByTestId(container, 'mock-script-input') as HTMLTextAreaElement,
+        '',
+      );
+      clickEl(getByTestId(container, 'save-mock-script-btn'));
+      await vi.waitFor(async () => {
+        const storedSession = await fakeBrowser.storage.session.get(
+          MOCK_SCRIPT_SESSION_KEY,
+        );
+        expect(storedSession[MOCK_SCRIPT_SESSION_KEY]).toBeUndefined();
+      });
+
+      // 7. handleProviderChange catches storage rejection without unhandledRejection
+      vi.spyOn(fakeBrowser.storage.local, 'set').mockRejectedValueOnce(
+        new Error('Provider switch storage failure'),
+      );
+      setSelectValue(
+        getByTestId(container, 'provider-select') as HTMLSelectElement,
+        'anthropic',
+      );
+      await vi.waitFor(() => {
+        expect(
+          getByTestId(container, 'settings-feedback').textContent,
+        ).toContain('Provider switch storage failure');
+      });
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

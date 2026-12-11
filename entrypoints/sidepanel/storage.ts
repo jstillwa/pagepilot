@@ -1,9 +1,6 @@
 import { browser } from 'wxt/browser';
-import {
-  isValidMockScript,
-  type MockScript,
-  validateProviderUrl,
-} from '../../src/llm/types';
+import { isValidMockScript, type MockScript } from '../../src/llm/types';
+import { validateProviderUrl } from '../../src/llm/url-policy';
 import {
   getProviderProfile,
   isProviderId,
@@ -28,9 +25,6 @@ export interface SidePanelUiSettings {
   readonly domainPolicy: DomainPolicyConfig;
   readonly maxTurns: number;
 }
-
-// Re-export for SettingsDrawer until W3-B migrates its import to src/llm/types.
-export { isValidMockScript };
 
 let memoryMockScriptOverride: MockScript | undefined;
 
@@ -271,7 +265,7 @@ export async function loadUiSettings(): Promise<SidePanelUiSettings> {
   }
 }
 
-async function resolveSecretCheckKeys(
+export async function resolveSecretCheckKeys(
   customBaseUrl: string,
   options: SaveUiSettingsOptions,
 ): Promise<string[]> {
@@ -359,11 +353,10 @@ export interface PanelState {
   settings: SidePanelUiSettings;
   vaultStatus: VaultStatus | null;
   mockOverride?: MockScript;
-  mockText: string;
 }
 
 export function createDefaultPanelState(): PanelState {
-  return { settings: getDefaultUiSettings(), vaultStatus: null, mockText: '' };
+  return { settings: getDefaultUiSettings(), vaultStatus: null };
 }
 
 export async function loadInitialSidePanelState(
@@ -384,6 +377,5 @@ export async function loadInitialSidePanelState(
     settings,
     vaultStatus,
     mockOverride,
-    mockText: mockOverride ? JSON.stringify(mockOverride, null, 2) : '',
   };
 }

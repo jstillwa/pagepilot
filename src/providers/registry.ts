@@ -35,12 +35,10 @@ export interface ProviderProfile {
   readonly name: string;
   readonly wire: WireProtocol;
   readonly defaultBaseUrl: string;
-  readonly placeholderBaseUrl?: string;
   readonly defaultModel: string;
   readonly requiresApiKey: boolean;
   readonly requiresCustomBaseUrl: boolean;
   readonly isLocal: boolean;
-  readonly supportsCustomBaseUrl: boolean;
   readonly authHeader: ProviderAuthHeader;
   readonly requiredOriginPattern: string | null;
 }
@@ -50,7 +48,6 @@ interface ProfileInput {
   readonly name: string;
   readonly wire: WireProtocol;
   readonly defaultBaseUrl: string;
-  readonly placeholderBaseUrl?: string;
   readonly defaultModel: string;
   readonly requiresApiKey?: boolean;
   readonly requiresCustomBaseUrl?: boolean;
@@ -103,14 +100,10 @@ function defineProfile(input: ProfileInput): ProviderProfile {
     name: input.name,
     wire: input.wire,
     defaultBaseUrl: input.defaultBaseUrl,
-    ...(input.placeholderBaseUrl !== undefined
-      ? { placeholderBaseUrl: input.placeholderBaseUrl }
-      : {}),
     defaultModel: input.defaultModel,
     requiresApiKey: input.requiresApiKey ?? true,
     requiresCustomBaseUrl: input.requiresCustomBaseUrl ?? false,
     isLocal: input.isLocal ?? false,
-    supportsCustomBaseUrl: input.id !== 'mock',
     authHeader: input.authHeader ?? 'authorization-bearer',
     requiredOriginPattern:
       input.requiredOriginPattern !== undefined
@@ -165,8 +158,6 @@ export const PROVIDER_REGISTRY: Readonly<Record<ProviderId, ProviderProfile>> =
       name: 'Azure AI Foundry (v1)',
       wire: 'openai-responses',
       defaultBaseUrl: '',
-      placeholderBaseUrl:
-        'https://your-resource.services.ai.azure.com/openai/v1',
       defaultModel: 'gpt-4.1',
       requiresCustomBaseUrl: true,
       authHeader: 'api-key',
@@ -206,7 +197,6 @@ export const PROVIDER_REGISTRY: Readonly<Record<ProviderId, ProviderProfile>> =
       name: 'Custom OpenAI-Compatible',
       wire: 'openai-chat',
       defaultBaseUrl: '',
-      placeholderBaseUrl: 'https://api.example.com/v1',
       defaultModel: '',
       requiresApiKey: false,
       requiresCustomBaseUrl: true,

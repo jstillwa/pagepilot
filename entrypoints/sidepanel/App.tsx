@@ -136,10 +136,13 @@ export function App(props: AppProps) {
         : null);
     setSettingsDialog({ open: true, target });
   };
-  const handleCloseSettings = useCallback(
-    () => setSettingsDialog((prev) => ({ ...prev, open: false })),
-    [],
-  );
+  const handleCloseSettings = useCallback(() => {
+    setSettingsDialog((prev) => ({ ...prev, open: false }));
+    void storage
+      .loadMockScriptOverride()
+      .then((mockOverride) => setPanelState((s) => ({ ...s, mockOverride })))
+      .catch(() => {});
+  }, []);
 
   if (!disclosure.accepted) {
     return (
@@ -174,7 +177,10 @@ export function App(props: AppProps) {
         onClose={handleCloseSettings}
         settings={panelState.settings}
         onUpdateSettings={async (next, opts) => {
-          const saved = await storage.saveUiSettings(next, opts);
+          const saved = await storage.saveUiSettings(next, {
+            ...opts,
+            vaultStore,
+          });
           setPanelState((s) => ({ ...s, settings: saved }));
         }}
         vaultStore={vaultStore}
@@ -183,15 +189,6 @@ export function App(props: AppProps) {
         hostPermissions={hostPermissions}
         hasAllUrls={tabState.hasAllUrls}
         onRefreshPermissions={tabState.refreshGlobalPermissions}
-        mockScriptText={panelState.mockText}
-        onSaveMockScript={async (script, rawText) => {
-          await storage.saveMockScriptOverride(script);
-          setPanelState((s) => ({
-            ...s,
-            mockOverride: script ?? undefined,
-            mockText: rawText,
-          }));
-        }}
       />
     </main>
   );
