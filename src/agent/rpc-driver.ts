@@ -6,19 +6,10 @@ import {
   type SessionControlEnvelope,
 } from '../background/rpc';
 import type {
-  ActionReceipt,
-  ActuatorCommand,
   AgentMode,
   BrowserDriver,
   CompiledToolName,
-  ManageTabsParams,
-  ManageTabsResult,
-  NavigateParams,
-  PageSnapshot,
-  ReadPageOptions,
   RpcResponse,
-  ScreenshotOptions,
-  ScreenshotResult,
 } from '../driver/types';
 import type { LlmClient } from '../llm/client';
 import { collectTargetSecrets } from '../llm/redaction';
@@ -31,6 +22,7 @@ import {
 } from '../llm/types';
 import {
   getProviderProfile,
+  PROVIDER_IDS,
   type ProviderId,
   resolveProviderBaseUrl,
 } from '../providers/registry';
@@ -38,7 +30,11 @@ import type { DomainPolicyConfig } from '../safety/domain-policy';
 import type { PromptFramer } from '../safety/prompt-framing';
 import { getErrorMessage } from '../shared/errors';
 import { isPlainObject } from '../shared/guards';
-import { type VaultStore, VaultUninitializedError } from '../vault/vault-store';
+import {
+  VaultLockedError,
+  type VaultStore,
+  VaultUninitializedError,
+} from '../vault/vault-store';
 import {
   type ActiveRunState,
   AgentCredentialError,
@@ -122,19 +118,16 @@ export function createRpcBrowserDriver(
       }
     },
     getAttachedTabs: () => attached,
-    readPage: (tabId, options?: ReadPageOptions) =>
-      callTool<PageSnapshot>('read_page', tabId, options ?? {}),
-    actuate: (tabId, command: ActuatorCommand) =>
-      callTool<ActionReceipt>(command.kind, tabId, command),
-    navigate: (params: NavigateParams) =>
-      callTool<{ url: string; title: string }>('navigate', params.tabId, {
+    readPage: (tabId, options) => callTool('read_page', tabId, options ?? {}),
+    actuate: (tabId, command) => callTool(command.kind, tabId, command),
+    navigate: (params) =>
+      callTool('navigate', params.tabId, {
         url: params.url,
         waitUntil: params.waitUntil,
       }),
-    manageTabs: (params: ManageTabsParams) =>
-      callTool<ManageTabsResult>('manage_tabs', undefined, params),
-    captureView: (tabId, options?: ScreenshotOptions) =>
-      callTool<ScreenshotResult>('capture_view', tabId, options ?? {}),
+    manageTabs: (params) => callTool('manage_tabs', undefined, params),
+    captureView: (tabId, options) =>
+      callTool('capture_view', tabId, options ?? {}),
   };
 }
 
@@ -152,6 +145,34 @@ export async function clearSessionWithDriver(
 ): Promise<void> {
   const fn = (driver as { clearSession?: () => Promise<void> }).clearSession;
   if (typeof fn === 'function') await fn.call(driver).catch(() => {});
+}
+
+async function collectAllVaultSecrets(
+  vaultStore: VaultStore,
+): Promise<string[]> {
+  const secrets = new Set<string>();
+  for (const id of PROVIDER_IDS) {
+    try {
+      const cred = await vaultStore.getCredential(id);
+      if (!cred) continue;
+      for (const s of collectTargetSecrets({
+        wire: 'mock',
+        baseUrl: '',
+        model: '',
+        apiKey: cred.apiKey,
+        headers: cred.headers,
+      })) {
+        secrets.add(s);
+      }
+    } catch (err) {
+      if (
+        err instanceof VaultLockedError ||
+        err instanceof VaultUninitializedError
+      )
+        break;
+    }
+  }
+  return [...secrets];
 }
 
 export async function initializeRunStateAndTarget(params: {
@@ -175,7 +196,7 @@ export async function initializeRunStateAndTarget(params: {
     domainPolicy: params.domainPolicy,
     driver,
     promptFramer: params.promptFramer,
-    attachedTabs: new Set<number>(),
+    attachedTabs: new Set(),
     lastSnapshots: new Map(),
     hasIncognitoTab: params.hasIncognitoTab ?? false,
     lastKnownUrl: '',
@@ -190,7 +211,12 @@ export async function initializeRunStateAndTarget(params: {
     params.options,
     params.vaultStore,
   );
-  runState.activeSecrets.push(...collectTargetSecrets(target));
+  runState.activeSecrets.push(
+    ...new Set([
+      ...collectTargetSecrets(target),
+      ...(await collectAllVaultSecrets(params.vaultStore)),
+    ]),
+  );
   await syncModeWithDriver(params.mode, runState.driver);
   return { runState, target };
 }
@@ -250,44 +276,26 @@ export async function tryStreamAssistantTurn(params: {
   try {
     let response: LlmResponse | undefined;
     for await (const ev of llmClient.stream(request)) {
-      if (ev.type === 'text_delta')
+      if (ev.type === 'done') {
+        response = ev.response;
+        continue;
+      }
+      if (ev.type === 'usage') continue;
+      const base = { sessionId: run.sessionId, turn: nextTurn };
+      if (ev.type === 'text_delta' || ev.type === 'reasoning_delta') {
+        emit({ ...base, type: ev.type, text: ev.text });
+      } else if (ev.type === 'tool_call_start') {
+        emit({ ...base, type: ev.type, id: ev.id, name: ev.name });
+      } else if (ev.type === 'tool_call_delta') {
         emit({
-          type: 'text_delta',
-          sessionId: run.sessionId,
-          turn: nextTurn,
-          text: ev.text,
-        });
-      else if (ev.type === 'reasoning_delta')
-        emit({
-          type: 'reasoning_delta',
-          sessionId: run.sessionId,
-          turn: nextTurn,
-          text: ev.text,
-        });
-      else if (ev.type === 'tool_call_start')
-        emit({
-          type: 'tool_call_start',
-          sessionId: run.sessionId,
-          turn: nextTurn,
-          id: ev.id,
-          name: ev.name,
-        });
-      else if (ev.type === 'tool_call_delta')
-        emit({
-          type: 'tool_call_delta',
-          sessionId: run.sessionId,
-          turn: nextTurn,
+          ...base,
+          type: ev.type,
           id: ev.id,
           argumentsDelta: ev.argumentsDelta,
         });
-      else if (ev.type === 'tool_call_done')
-        emit({
-          type: 'tool_call_done',
-          sessionId: run.sessionId,
-          turn: nextTurn,
-          toolCall: ev.toolCall,
-        });
-      else if (ev.type === 'done') response = ev.response;
+      } else {
+        emit({ ...base, type: ev.type, toolCall: ev.toolCall });
+      }
     }
     if (!response)
       throw new Error('LLM stream ended without a final response.');

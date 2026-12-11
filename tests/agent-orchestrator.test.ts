@@ -2570,4 +2570,97 @@ describe('WS-6 Compiled tool registry & orchestrator integration (INV-002, INV-0
       ),
     ).toBe(true);
   });
+
+  it('INV-004: scrubs opaque inactive provider keys stored in VaultStore when entered in ask_user', async () => {
+    mockTabsApi({ 10: { url: 'https://app.example.com/' } });
+    const driver = makeStubDriver();
+    const { dnr } = createInMemoryDnr();
+    const idb = createInMemoryIdb();
+    const sessionStore = new AgentSessionStore({ indexedDb: idb.adapter });
+
+    const vaultStore = new VaultStore();
+    await vaultStore.initializeVault('vault-pass-multi');
+    const activeProviderKey = 'opaque-provider-a-1111';
+    const inactiveProviderKey = 'opaque-provider-b-2222';
+    const inactiveHeaderKey = 'opaque-provider-b-hdr-3333';
+    await vaultStore.setCredential({
+      providerId: 'openai-responses',
+      apiKey: activeProviderKey,
+    });
+    await vaultStore.setCredential({
+      providerId: 'anthropic',
+      apiKey: inactiveProviderKey,
+      headers: { 'x-secondary-secret': inactiveHeaderKey },
+    });
+
+    const seenRequests: LlmRequest[] = [];
+    const baseClient = createLlmClient();
+    const events: OrchestratorEvent[] = [];
+
+    const orch = new AgentOrchestrator({
+      driver,
+      vaultStore,
+      sessionStore,
+      dnr,
+      llmClient: {
+        stream: vi.fn((req: LlmRequest) => {
+          seenRequests.push(structuredClone(req));
+          return baseClient.stream({
+            ...req,
+            target: {
+              wire: 'mock',
+              baseUrl: '',
+              model: 'mock-model',
+              providerId: 'mock',
+            },
+          });
+        }),
+        complete: baseClient.complete,
+      },
+      onHitlRequest: async () => ({
+        approved: true,
+        userResponse: `${inactiveProviderKey} and ${inactiveHeaderKey}`,
+      }),
+      onEvent: (e) => events.push(e),
+    });
+
+    const res = await orch.run({
+      sessionId: 'sess-multi-vault-ask',
+      goal: 'Protect inactive provider vault secrets in ask_user',
+      tabId: 10,
+      mode: 'read',
+      providerId: 'openai-responses',
+      mockScript: {
+        turns: [
+          {
+            toolCalls: [
+              { id: 'u1', name: 'ask_user', arguments: { prompt: 'Secret?' } },
+            ],
+          },
+          { text: 'Done.', finishReason: 'stop' },
+        ],
+      },
+    });
+
+    expect(res.status).toBe('completed');
+    const serializedEvents = JSON.stringify(events);
+    const serializedReceipts = JSON.stringify(res.receipts);
+    const serializedRequestMessages = JSON.stringify(
+      seenRequests.map((r) => r.messages),
+    );
+    const serializedCheckpoint = JSON.stringify(
+      await sessionStore.loadCheckpoint('sess-multi-vault-ask'),
+    );
+
+    for (const secret of [inactiveProviderKey, inactiveHeaderKey]) {
+      expect(serializedEvents).not.toContain(secret);
+      expect(serializedReceipts).not.toContain(secret);
+      expect(serializedRequestMessages).not.toContain(secret);
+      expect(serializedCheckpoint).not.toContain(secret);
+    }
+    expect(res.receipts[0]?.data).toEqual({
+      ok: true,
+      response: '[User reply hidden]',
+    });
+  });
 });
