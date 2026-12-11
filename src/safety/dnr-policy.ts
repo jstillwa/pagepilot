@@ -1,5 +1,8 @@
 import { type Browser, browser as wxtBrowser } from 'wxt/browser';
-import { matchesCanonicalDomain } from '../net/url-kernel';
+import {
+  CLOUD_METADATA_DNR_HOSTS,
+  matchesCanonicalDomain,
+} from '../net/url-kernel';
 import {
   type DomainPolicyConfig,
   type DomainPolicyDecision,
@@ -170,8 +173,11 @@ export function buildSessionDnrRules(
       : guardlistOverrides;
   pushDomainRules(effectiveOverrides, 25, 'allow');
 
-  // Priority 30: Explicit blocklist always wins
+  // Priority 30: Explicit blocklist always wins over allowlist/guardlist overrides
   pushDomainRules(blocklist, 30, 'block');
+
+  // Priority 40: Cloud metadata & mapped/IPv6 metadata endpoints are non-overridable
+  pushDomainRules(CLOUD_METADATA_DNR_HOSTS, 40, 'block');
 
   return rules;
 }
@@ -275,12 +281,10 @@ export class DnrPolicyManager {
       ruleIdStart: this.ruleIdStart,
       ruleIdEnd: this.ruleIdEnd,
     });
-
     if (removeRuleIds.length === 0 && addRules.length === 0) {
       this.activeRuleIds.clear();
       return;
     }
-
     try {
       await this.dnr.updateSessionRules({ removeRuleIds, addRules });
       this.activeRuleIds = new Set(addRules.map((r) => r.id));
@@ -343,18 +347,15 @@ export class DnrPolicyManager {
   activate(): Promise<void> {
     return this.enqueue(() => this.activateInternal());
   }
-
   updatePolicy(
     policy: DomainPolicyConfig,
     tabIds?: readonly number[],
   ): Promise<void> {
     return this.enqueue(() => this.updatePolicyInternal(policy, tabIds));
   }
-
   setTrackedTabIds(tabIds: readonly number[]): Promise<void> {
     return this.enqueue(() => this.updatePolicyInternal(this.policy, tabIds));
   }
-
   deactivate(): Promise<void> {
     return this.enqueue(() => this.deactivateInternal());
   }

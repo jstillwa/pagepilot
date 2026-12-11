@@ -242,5 +242,46 @@ describe('WS-5 domain-policy (INV-006)', () => {
         evaluateDomainPolicy('https://chrome.google.com/search?q=ok').allowed,
       ).toBe(true);
     });
+
+    it('blocks all cloud metadata and link-local hosts non-overridably regardless of guardlistOverrides or allowlist', () => {
+      const metadataUrls = [
+        'http://169.254.169.254/latest/meta-data/',
+        'http://169.254.170.2/v2/credentials',
+        'http://metadata.google.internal/computeMetadata/v1/',
+        'http://metadata.goog/computeMetadata/v1/',
+        'http://sub.metadata.goog/v1',
+        'http://[fd00:ec2::254]/latest/meta-data/',
+        'http://[::ffff:169.254.170.2]/v2/credentials',
+        'http://[fe80::1]/',
+      ];
+      for (const url of metadataUrls) {
+        const defaultDecision = evaluateDomainPolicy(url);
+        expect(defaultDecision.allowed, `default block for ${url}`).toBe(false);
+        expect(defaultDecision.reason).toBe('GUARDLIST_BLOCKED');
+
+        const overrideAttempt = evaluateDomainPolicy(url, {
+          includeDefaultGuardlist: false,
+          guardlistOverrides: [
+            '169.254.169.254',
+            '169.254.170.2',
+            'metadata.google.internal',
+            'metadata.goog',
+            '[fd00:ec2::254]',
+          ],
+          allowlist: [
+            '169.254.169.254',
+            '169.254.170.2',
+            'metadata.google.internal',
+            'metadata.goog',
+            '[fd00:ec2::254]',
+          ],
+        });
+        expect(
+          overrideAttempt.allowed,
+          `non-overridable block for ${url}`,
+        ).toBe(false);
+        expect(overrideAttempt.reason).toBe('GUARDLIST_BLOCKED');
+      }
+    });
   });
 });

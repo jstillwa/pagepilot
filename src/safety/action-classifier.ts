@@ -174,27 +174,29 @@ function isCrossOriginOrDisallowed(
 }
 
 function buildSignals(meta: LiveTargetMetadata, request: ActionRequestContext) {
+  const m = meta;
   const snap: TargetSnapshot = {
-    ref: meta.ref ?? '',
+    ref: m.ref ?? '',
     accessibleName: normWs(
-      meta.accessibleName ??
-        meta.ariaLabel ??
-        meta.textContent ??
-        meta.title ??
-        meta.placeholder,
+      m.accessibleName ??
+        m.ariaLabel ??
+        m.textContent ??
+        m.title ??
+        m.placeholder,
     ),
-    recordFingerprint: meta.recordFingerprint ?? '',
-    formAction: normWs(meta.formAction),
-    formMethod: normWs(meta.formMethod).toUpperCase(),
-    role: normLo(meta.role),
-    tagName: normLo(meta.tagName),
-    inputType: normLo(meta.inputType),
-    targetUrl: normWs(meta.targetUrl),
+    recordFingerprint: m.recordFingerprint ?? '',
+    formAction: normWs(m.formAction),
+    formMethod: normWs(m.formMethod).toUpperCase(),
+    role: normLo(m.role),
+    tagName: normLo(m.tagName),
+    inputType: normLo(m.inputType),
+    targetUrl: normWs(m.targetUrl),
     decisionLevel: 'allow',
   };
-  const pageUrl = request.pageUrl ?? meta.pageUrl;
-  const targetUrl = resolveUrl(request.targetUrl ?? meta.targetUrl, pageUrl);
-  const resolvedFormAction = resolveUrl(meta.formAction, pageUrl);
+  const pageUrl = request.pageUrl ?? m.pageUrl;
+  const reqTargetUrl = resolveUrl(request.targetUrl, pageUrl);
+  const metaTargetUrl = resolveUrl(m.targetUrl, pageUrl);
+  const formAction = resolveUrl(m.formAction, pageUrl);
   const isBtn =
     snap.tagName === 'button' ||
     snap.role === 'button' ||
@@ -202,16 +204,17 @@ function buildSignals(meta: LiveTargetMetadata, request: ActionRequestContext) {
       (snap.inputType === 'submit' || snap.inputType === 'button'));
   const isActKey =
     request.key === 'Enter' ||
-    (request.key === ' ' && (isBtn || meta.isSubmitControl === true));
-  const page = safeUrl(pageUrl);
-  const target = safeUrl(targetUrl ?? resolvedFormAction);
-  const m = meta;
+    (request.key === ' ' && (isBtn || m.isSubmitControl === true));
+  const paths = [pageUrl, reqTargetUrl, metaTargetUrl, formAction].map(
+    (u) => safeUrl(u)?.pathname ?? '',
+  );
   return {
-    meta,
+    meta: m,
     snap,
     action: request.action,
-    targetUrl,
-    resolvedFormAction,
+    targetUrl: reqTargetUrl ?? metaTargetUrl,
+    metaTargetUrl,
+    formAction,
     targetText: [
       m.accessibleName,
       m.ariaLabel,
@@ -227,9 +230,8 @@ function buildSignals(meta: LiveTargetMetadata, request: ActionRequestContext) {
       .join(' '),
     nearbyText: normWs(m.nearbyText),
     autocomplete: normLo(m.autocomplete),
-    pageOrigin: page?.origin ?? null,
-    pagePath: page?.pathname ?? '',
-    targetPath: target?.pathname ?? '',
+    pageOrigin: safeUrl(pageUrl)?.origin ?? null,
+    paths,
     isSubmit:
       m.isSubmitControl === true ||
       (request.action === 'click' && isBtn) ||
@@ -240,7 +242,7 @@ function buildSignals(meta: LiveTargetMetadata, request: ActionRequestContext) {
 type Ctx = ReturnType<typeof buildSignals>;
 
 const pathMatches = (c: Ctx, re: RegExp): boolean =>
-  re.test(c.pagePath) || re.test(c.targetPath);
+  c.paths.some((p) => re.test(p));
 
 function collectTakeoverReasons(c: Ctx): ActionRiskReason[] {
   const reasons: ActionRiskReason[] = [];
@@ -300,16 +302,17 @@ function collectConfirmReasons(c: Ctx): ActionRiskReason[] {
   ) {
     reasons.push('PUBLISH_OR_SUBMIT');
   }
-  const isFormSubmit = act && c.resolvedFormAction !== undefined;
+  const isFormSubmit = act && c.formAction !== undefined;
   const isNav =
     action === 'navigate' ||
     action === 'manage_tabs' ||
     (action === 'click' && (snap.tagName === 'a' || snap.role === 'link')) ||
     isFormSubmit;
   if (
-    (isFormSubmit &&
-      isCrossOriginOrDisallowed(pageOrigin, c.resolvedFormAction)) ||
-    (isNav && isCrossOriginOrDisallowed(pageOrigin, c.targetUrl))
+    (isFormSubmit && isCrossOriginOrDisallowed(pageOrigin, c.formAction)) ||
+    (isNav &&
+      (isCrossOriginOrDisallowed(pageOrigin, c.targetUrl) ||
+        isCrossOriginOrDisallowed(pageOrigin, c.metaTargetUrl)))
   ) {
     reasons.push('CROSS_ORIGIN_NAVIGATION');
   }
@@ -383,17 +386,14 @@ export function verifyActionTarget(
   if (changes.length === 0 && !escalated) {
     return { ok: true, classification: cls };
   }
-  const reasonParts: string[] = [];
-  if (changes.length > 0) reasonParts.push(`mutated [${changes.join('; ')}]`);
-  if (escalated) {
-    reasonParts.push(
-      `risk escalated ${expected.decisionLevel} -> ${cls.level}`,
-    );
-  }
+  const parts = [
+    changes.length > 0 ? `mutated [${changes.join('; ')}]` : '',
+    escalated ? `risk escalated ${expected.decisionLevel} -> ${cls.level}` : '',
+  ].filter(Boolean);
   return {
     ok: false,
     code: 'TARGET_CHANGED',
-    reason: `TOCTOU verification aborted: ${reasonParts.join(', ')}`,
+    reason: `TOCTOU verification aborted: ${parts.join(', ')}`,
     changes,
     currentClassification: cls,
   };

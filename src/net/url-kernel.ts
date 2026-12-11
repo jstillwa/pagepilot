@@ -66,6 +66,14 @@ export const BLOCKED_METADATA_HOSTS: ReadonlySet<string> = new Set([
   '169.254.170.2',
 ]);
 
+export const CLOUD_METADATA_DNR_HOSTS: readonly string[] = [
+  '169.254.169.254',
+  '169.254.170.2',
+  'metadata.google.internal',
+  'metadata.goog',
+  '[fd00:ec2::254]',
+];
+
 const EMBEDDED_IPV4_DOTTED_RE =
   /^::(?:ffff:)?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i;
 const EMBEDDED_IPV4_HEX_RE = /^::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i;
@@ -161,6 +169,8 @@ export function isAlwaysBlockedHost(hostname: string): boolean {
   if (!host) return true;
   if (
     BLOCKED_METADATA_HOSTS.has(host) ||
+    host.endsWith('.metadata.google.internal') ||
+    host.endsWith('.metadata.goog') ||
     host === 'fd00:ec2::254' ||
     /^fd00:0*ec2(?::0+){0,5}:0*254$/.test(host) ||
     host === '::' ||

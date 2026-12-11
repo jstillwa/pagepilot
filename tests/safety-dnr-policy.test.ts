@@ -370,4 +370,43 @@ describe('WS-5 dnr-policy (INV-006)', () => {
     expect(rules).toEqual([]);
     expect(fakeBrowser.webNavigation.onCommitted.hasListeners()).toBe(false);
   });
+
+  it('emits non-overridable DNR block rules for all cloud metadata hosts including 169.254.170.2, metadata.goog, and [fd00:ec2::254]', () => {
+    const rules = buildSessionDnrRules(
+      {
+        includeDefaultGuardlist: false,
+        guardlistOverrides: [
+          '169.254.169.254',
+          '169.254.170.2',
+          'metadata.google.internal',
+          'metadata.goog',
+        ],
+        allowlist: ['example.com', '169.254.170.2', 'metadata.goog'],
+      },
+      { tabIds: [5] },
+    );
+
+    const metadataDomainBlock = rules.find(
+      (r) =>
+        r.action.type === 'block' &&
+        (r.priority ?? 0) > 25 &&
+        r.condition.requestDomains?.includes('169.254.170.2'),
+    );
+    expect(metadataDomainBlock).toBeDefined();
+    expect(metadataDomainBlock?.condition.requestDomains).toEqual(
+      expect.arrayContaining([
+        '169.254.169.254',
+        '169.254.170.2',
+        'metadata.google.internal',
+        'metadata.goog',
+      ]),
+    );
+
+    const ipv6MetadataFilters = rules
+      .filter((r) => r.action.type === 'block' && (r.priority ?? 0) > 25)
+      .map((r) => r.condition.urlFilter)
+      .filter((f): f is string => typeof f === 'string');
+
+    expect(ipv6MetadataFilters).toContain('*://[fd00:ec2::254]/*');
+  });
 });

@@ -314,10 +314,23 @@ describe('WS-5 redactor (INV-007)', () => {
     expect(dialogScrubbed).not.toContain('correct horse');
     expect(dialogScrubbed).not.toContain('alpha beta');
 
+    // Truncated PEM private key without END marker redacts from BEGIN to end of text
+    const truncatedPem =
+      'debug prefix -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA_synthetic_truncated_body';
+    const scrubbedTruncated = redactText(truncatedPem);
+    expect(scrubbedTruncated).toBe('debug prefix [REDACTED:PRIVATE_KEY]');
+    expect(scrubbedTruncated).not.toContain('MIIEowIBAAKCAQEA');
+
+    const completeThenTruncated =
+      '-----BEGIN PRIVATE KEY-----\nAAA\n-----END PRIVATE KEY----- mid -----BEGIN EC PRIVATE KEY-----\nTRUNCATED_SECRET';
+    expect(redactText(completeThenTruncated)).toBe(
+      '[REDACTED:PRIVATE_KEY] mid [REDACTED:PRIVATE_KEY]',
+    );
+
     // Linear-time private key block handling on thousands of unmatched BEGIN markers
     const unmatchedBegins = '-----BEGIN PRIVATE KEY-----\n'.repeat(5_000);
     const start = performance.now();
-    expect(redactText(unmatchedBegins)).toBe(unmatchedBegins);
+    expect(redactText(unmatchedBegins)).toBe('[REDACTED:PRIVATE_KEY]');
     expect(performance.now() - start).toBeLessThan(100);
   });
 });

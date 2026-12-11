@@ -210,7 +210,11 @@ export function redactPrivateKeyBlocks(text: string): string {
     if (!beginMatch) break;
     END_PRIVATE_KEY_RE.lastIndex = beginMatch.index + beginMatch[0].length;
     const endMatch = END_PRIVATE_KEY_RE.exec(text);
-    if (!endMatch) break;
+    if (!endMatch) {
+      out += text.slice(cursor, beginMatch.index);
+      out += '[REDACTED:PRIVATE_KEY]';
+      return out;
+    }
     out += text.slice(cursor, beginMatch.index);
     out += '[REDACTED:PRIVATE_KEY]';
     cursor = endMatch.index + endMatch[0].length;

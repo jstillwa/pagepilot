@@ -1,6 +1,7 @@
 import {
   canonicalizeDomainPattern,
   canonicalizeHttpUrl,
+  isAlwaysBlockedHost,
   isRestrictedBrowserStore,
   matchesCanonicalDomain,
   type UrlBlockReason,
@@ -208,6 +209,19 @@ export function evaluateDomainPolicy(
         origin,
       };
     }
+  }
+
+  // Cloud/link-local/brokered metadata & always-blocked hosts cannot be overridden
+  if (isAlwaysBlockedHost(hostname)) {
+    return {
+      allowed: false,
+      reason: 'GUARDLIST_BLOCKED',
+      detail: `Hostname "${hostname}" is a blocked cloud metadata or link-local address`,
+      matchedRule: hostname,
+      canonicalUrl,
+      hostname,
+      origin,
+    };
   }
 
   const overrides = normalizeDomainList(policy.guardlistOverrides);

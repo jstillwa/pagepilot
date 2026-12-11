@@ -115,4 +115,14 @@ describe('WS-5 prompt-framing (INV-006)', () => {
     expect(() => generateSessionNonce(Number.POSITIVE_INFINITY)).toThrow();
     expect(() => generateSessionNonce(65_537)).toThrow();
   });
+
+  it('redacts truncated PEM private key headers without END marker inside framed page text', () => {
+    const framer = createPromptFramer();
+    const framed = framer.frameUntrusted(
+      'page_text',
+      'Snapshot snippet:\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAAS_synthetic_truncated',
+    );
+    expect(framed).toContain('Snapshot snippet:\n[REDACTED:PRIVATE_KEY]');
+    expect(framed).not.toContain('MIIEvQIBADANBgkqhkiG9w0BAQEFAAS');
+  });
 });
