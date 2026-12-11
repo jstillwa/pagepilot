@@ -1,12 +1,9 @@
 import { render } from 'preact';
+import { App, type AppProps } from './App';
+import './styles.css';
 
-export function SidePanelApp() {
-  return (
-    <main>
-      <h1>BYOK Browser Agent (Alpha)</h1>
-      <p>Side panel scaffold ready.</p>
-    </main>
-  );
+export function SidePanelApp(props: AppProps = {}) {
+  return <App {...props} />;
 }
 
 const root = document.getElementById('app');
