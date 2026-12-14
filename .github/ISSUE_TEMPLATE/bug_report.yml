@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report a reproducible bug in PagePilot
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Thank you for reporting an issue with PagePilot. Please do not report security vulnerabilities here—use [GitHub Security Advisories](https://github.com/jstillwa/pagepilot/security/advisories/new) instead.
+
+  - type: dropdown
+    id: browser
+    attributes:
+      label: Browser
+      options:
+        - Google Chrome
+        - Microsoft Edge
+        - Mozilla Firefox (140+)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: PagePilot & Browser Version
+      placeholder: "e.g., PagePilot 0.1.0 on Firefox 162.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Configured Provider
+      options:
+        - OpenAI (Responses)
+        - OpenAI (Chat Completions)
+        - Anthropic
+        - Google Gemini
+        - OpenRouter
+        - Azure AI Foundry
+        - Ollama (Local)
+        - LM Studio (Local)
+        - llama.cpp (Local)
+        - Custom OpenAI-Compatible
+        - Mock (Demo / Test)
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to reproduce the issue (include whether Read or Act mode was active).
+      placeholder: |
+        1. Open PagePilot Side Panel on ...
+        2. Run goal ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true

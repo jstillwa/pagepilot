@@ -346,9 +346,7 @@ describe('WS-7 Preact Side Panel UI', () => {
     });
 
     expect(getByTestId(container, 'prominent-disclosure')).toBeTruthy();
-    expect(container.querySelector('h1')?.textContent).toBe(
-      'BYOK Browser Agent (Alpha)',
-    );
+    expect(container.querySelector('h1')?.textContent).toBe('PagePilot');
 
     clickEl(getByTestId(container, 'accept-disclosure-btn'));
 

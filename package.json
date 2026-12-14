@@ -1,8 +1,18 @@
 {
-  "name": "byok-browser-agent",
+  "name": "pagepilot",
   "version": "0.1.0",
   "private": true,
-  "description": "Cross-browser BYOK agentic browser-control WebExtension (Alpha)",
+  "description": "PagePilot — Cross-browser BYOK agentic browser-control WebExtension",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "John Stillwagen",
+  "homepage": "https://github.com/jstillwa/pagepilot#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jstillwa/pagepilot.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jstillwa/pagepilot/issues"
+  },
   "type": "module",
   "packageManager": "pnpm@12.6.0",
   "scripts": {
@@ -13,7 +23,10 @@
     "build:edge": "wxt build -b edge",
     "build:firefox": "wxt build -b firefox --mv3",
     "zip": "wxt zip",
+    "zip:chrome": "wxt zip -b chrome",
+    "zip:edge": "wxt zip -b edge",
     "zip:firefox": "wxt zip -b firefox --mv3",
+    "zip:all": "pnpm zip:chrome && pnpm zip:edge && pnpm zip:firefox",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "typecheck": "wxt prepare && tsc --noEmit",

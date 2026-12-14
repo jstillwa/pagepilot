@@ -1,0 +1,30 @@
+name: Feature Request
+description: Propose an enhancement or new provider capability for PagePilot
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the workflow gap or capability you need.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should PagePilot behave while preserving Read/Act separation, zero-CDP parity, and privacy invariants?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: browsers
+    attributes:
+      label: Target Browsers
+      options:
+        - label: Google Chrome
+        - label: Microsoft Edge
+        - label: Mozilla Firefox (140+)

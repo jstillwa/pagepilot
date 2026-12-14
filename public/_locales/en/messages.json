@@ -1,8 +1,8 @@
 {
   "extName": {
-    "message": "BYOK Browser Agent (Alpha)"
+    "message": "PagePilot"
   },
   "extDescription": {
-    "message": "Cross-browser bring-your-own-key agentic browser control assistant (Alpha)."
+    "message": "Cross-browser bring-your-own-key agentic browser assistant."
   }
 }

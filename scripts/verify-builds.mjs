@@ -102,8 +102,13 @@ function verifyTarget(target, failures) {
   );
   assert(
     failures,
-    messages.extName?.message === 'BYOK Browser Agent (Alpha)',
+    messages.extName?.message === 'PagePilot',
     `[${target.name}] _locales/en/messages.json extName mismatch`,
+  );
+  assert(
+    failures,
+    sidepanelHtml.includes('<title>PagePilot</title>'),
+    `[${target.name}] sidepanel.html title must be "PagePilot"`,
   );
 
   const permissions = Array.isArray(manifest.permissions)
@@ -244,8 +249,8 @@ function verifyTarget(target, failures) {
     const gecko = manifest.browser_specific_settings?.gecko;
     assert(
       failures,
-      typeof gecko?.id === 'string' && gecko.id.length > 0,
-      '[firefox] browser_specific_settings.gecko.id must be set',
+      gecko?.id === 'pagepilot@jstillwa.dev',
+      `[firefox] browser_specific_settings.gecko.id must be "pagepilot@jstillwa.dev", got ${JSON.stringify(gecko?.id)}`,
     );
     assert(
       failures,
