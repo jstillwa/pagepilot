@@ -23,9 +23,7 @@ describe('WS-1 scaffold invariants', () => {
     document.body.appendChild(container);
     render(<SidePanelApp />, container);
 
-    expect(container.querySelector('h1')?.textContent).toBe(
-      'BYOK Browser Agent (Alpha)',
-    );
+    expect(container.querySelector('h1')?.textContent).toBe('PagePilot');
     expect(container.querySelectorAll('script')).toHaveLength(0);
   });
 
@@ -40,7 +38,10 @@ describe('WS-1 scaffold invariants', () => {
       extDescription: { message: string };
     };
 
-    expect(messages.extName.message).toBe('BYOK Browser Agent (Alpha)');
+    expect(messages.extName.message).toBe('PagePilot');
+    expect(messages.extDescription.message).toBe(
+      'Cross-browser bring-your-own-key agentic browser assistant.',
+    );
     expect(raw).not.toMatch(/chrome/i);
   });
 
@@ -84,6 +85,7 @@ describe('WS-1 scaffold invariants', () => {
     expect(edgeManifest.permissions).toContain('sidePanel');
     expect(firefoxManifest.permissions).not.toContain('sidePanel');
     expect(firefoxManifest.browser_specific_settings?.gecko).toMatchObject({
+      id: 'pagepilot@jstillwa.dev',
       strict_min_version: '140.0',
       data_collection_permissions: {
         required: ['websiteContent', 'browsingActivity'],

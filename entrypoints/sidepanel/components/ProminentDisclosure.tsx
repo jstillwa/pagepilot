@@ -17,7 +17,7 @@ export function ProminentDisclosure({
     >
       <header className="disclosure-header">
         <span className="badge badge-info">First-Run Data Notice</span>
-        <h1>BYOK Browser Agent (Alpha)</h1>
+        <h1>PagePilot</h1>
       </header>
 
       <div className="disclosure-body">

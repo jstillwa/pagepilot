@@ -26,7 +26,7 @@ import {
 const ROOT = process.cwd();
 const EXT_DIR = path.join(ROOT, '.output', 'firefox-mv3');
 const FIREFOX_BIN = '/usr/bin/firefox';
-const EXTENSION_ID = 'byok-browser-agent@nucleix.dev';
+const EXTENSION_ID = 'pagepilot@jstillwa.dev';
 const EXTENSION_UUID = '11111111-2222-4333-8444-555555555555';
 
 async function startOllamaMockServer() {

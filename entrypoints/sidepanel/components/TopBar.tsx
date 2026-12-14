@@ -108,7 +108,7 @@ export function TopBar({
     <>
       <header className="top-bar">
         <div className="top-bar-row">
-          <h1 className="brand-title">BYOK Browser Agent (Alpha)</h1>
+          <h1 className="brand-title">PagePilot</h1>
           <div className="top-bar-actions">
             {isRunning ? (
               <button
