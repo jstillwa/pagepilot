@@ -32,6 +32,7 @@
     "typecheck": "wxt prepare && tsc --noEmit",
     "test": "vitest run",
     "verify:builds": "node scripts/verify-builds.mjs",
+    "screenshots": "node scripts/capture-screenshots.mjs",
     "e2e:chrome": "node scripts/e2e-chrome.mjs",
     "e2e:edge": "node scripts/e2e-edge.mjs",
     "e2e:firefox": "node scripts/e2e-firefox.mjs",
