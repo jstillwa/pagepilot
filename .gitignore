@@ -12,3 +12,4 @@ coverage/
 *.zip
 *.xpi
 *.crx
+.agent/project/.lessons-cursor
